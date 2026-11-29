@@ -402,6 +402,11 @@ test('older history loads in pages; a merge lists the commits it brought in', as
   assert.equal(p2.commits.at(-1)!.subject, 'base');
   assert.ok(p2.commits.every((c) => !c.editable));
   assert.deepEqual(await repo.older(p2.commits.at(-1)!.sha), { commits: [], more: false });
+  // Going to a commit far down asks for all of what's above it at once.
+  const some = await repo.older(st.commits.at(-1)!.sha, false, 5);
+  assert.deepEqual(some.commits.map((c) => c.sha), p1.commits.slice(0, 5).map((c) => c.sha));
+  assert.ok(some.more);
+  assert.deepEqual(await repo.older(st.commits.at(-1)!.sha, false, 1000), { commits: [...p1.commits, ...p2.commits], more: false });
 
   const merge = st.commits[1];
   assert.ok(merge.merge);

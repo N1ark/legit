@@ -31,8 +31,9 @@ import { followSubmodules, submoduleSnapshot } from './follow.ts';
 /** How many commits to show, and how many past the first merge (not editable). */
 const LIMIT = 1000;
 const PAST_MERGE = 20;
-/** How many older commits each scroll loads, and how many of a merge's commits are listed. */
+/** How many older commits each scroll loads (at most, when asked for more: going to one far down), and how many of a merge's commits are listed. */
 const PAGE = 200;
+const MAX_PAGE = 20_000;
 const MERGED = 500;
 const BACKUPS = 'refs/legit/backups';
 /** Parsed diffs kept, and about how much memory they may take together. */
@@ -382,18 +383,20 @@ export class Repo {
   /**
    * First-parent history older than `sha` (the oldest commit shown so far), newest first.
    * It's never editable: it's past what `state()` lists. `pushed`: `sha` is on a remote, so all of it is.
+   * `n` commits, a page by default.
    */
-  async older(sha: string, pushed = false): Promise<OlderCommits> {
+  async older(sha: string, pushed = false, n = PAGE): Promise<OlderCommits> {
+    const page = Math.max(1, Math.min(MAX_PAGE, Math.floor(n) || PAGE));
     // Walked from `sha` itself, so a shallow clone's boundary ends the history instead of naming a parent it doesn't have.
     const [walk, unpushed] = await Promise.all([
-      this.git.firstParent(sha, PAGE + 2),
-      pushed ? '' : this.git.text(['rev-list', '--first-parent', `--max-count=${PAGE + 2}`, sha, '--not', '--remotes']),
+      this.git.firstParent(sha, page + 2),
+      pushed ? '' : this.git.text(['rev-list', '--first-parent', `--max-count=${page + 2}`, sha, '--not', '--remotes']),
     ]);
     const list = walk.slice(1);
     if (!list.length) return { commits: [], more: false };
     const local = new Set(unpushed.split('\n'));
     const commits = await this.git.loadCommits(list);
-    return { commits: commits.slice(0, PAGE).map((c) => info(c, local, false)), more: commits.length > PAGE };
+    return { commits: commits.slice(0, page).map((c) => info(c, local, false)), more: commits.length > page };
   }
 
   /** Commit `rev` (a SHA, a tag, `HEAD~3`…), and where it is in HEAD's first-parent history, if it's there. */

@@ -298,8 +298,8 @@ class App {
     if (first && sel.length === 1 && sel[0] !== WORK) this.prefetch(sel[0]);
   }
 
-  /** Load the next page of older history (the list calls this when scrolled near its end). */
-  async loadOlder(retry = false) {
+  /** Load the next page of older history (the list calls this when scrolled near its end), or the next `n` commits. */
+  async loadOlder(retry = false, n = OLDER_PAGE) {
     const from = this.repo?.commits.at(-1)?.sha;
     if (!from || this.atEnd) return;
     const cur = this.older?.from === from ? this.older : null;
@@ -310,14 +310,14 @@ class App {
     if (this.olderFailed?.sha === last.sha && (!retry || Date.now() - this.olderFailed.at < 3000)) return;
     this.olderFor = last.sha;
     this.loadingOlder = true;
-    const page = this.fetchOlder(from, cur, last);
+    const page = this.fetchOlder(from, cur, last, n);
     this.olderPage = page;
     return page;
   }
 
-  private async fetchOlder(from: string, cur: typeof this.older, last: CommitInfo) {
+  private async fetchOlder(from: string, cur: typeof this.older, last: CommitInfo, n: number) {
     try {
-      const r = await request<OlderCommits>(`/api/older/${last.sha}${last.pushed ? '?pushed=1' : ''}`);
+      const r = await request<OlderCommits>(`/api/older/${last.sha}?n=${n}${last.pushed ? '&pushed=1' : ''}`);
       // History changed meanwhile: the next call starts over from the new oldest commit.
       if (this.repo?.commits.at(-1)?.sha !== from || (this.older?.from === from ? this.older : null) !== cur) return;
       this.older = { from, commits: [...(cur?.commits ?? []), ...r.commits], more: r.more };
@@ -355,9 +355,12 @@ class App {
       toast.error(at.merged ? `${what} itself: a merge brought it in.` : `${what}.`);
       return false;
     }
-    // Stops at a page that fails (it said why), and once the branch moves.
-    for (let pages = Math.ceil(at.index / OLDER_PAGE) + 2; !this.bySha.has(at.sha) && !this.atEnd && pages > 0; pages--) {
-      await this.loadOlder(true);
+    // Down to it at once (and a page past it), not a page at a time: a page takes as long to ask for as thousands of commits
+    // take to read. Stops at a page that fails (it said why), and once the branch moves.
+    for (let tries = Math.ceil(at.index / OLDER_MAX) + 2; !this.bySha.has(at.sha) && !this.atEnd && tries > 0; tries--) {
+      const [base, older] = [this.repo?.commits ?? NONE, this.older];
+      const listed = base.length + (older && older.from === base.at(-1)?.sha ? older.commits.length : 0);
+      await this.loadOlder(true, Math.min(OLDER_MAX, Math.max(0, at.index - listed + 1) + OLDER_PAGE));
       if (this.olderFailed || this.repo?.head !== head) return false;
     }
     if (!this.bySha.has(at.sha)) {
@@ -1115,8 +1118,9 @@ export const EDITING = 'editing';
 export const app = new App();
 
 const NONE: CommitInfo[] = [];
-/** Commits in a page of older history (`PAGE` in server/repo.ts). */
+/** Commits in a page of older history, and the most asked for at once (`PAGE` and `MAX_PAGE` in server/repo.ts). */
 const OLDER_PAGE = 200;
+const OLDER_MAX = 20_000;
 
 /**
  * `next`, keeping the commits `prev` already had unchanged (a commit's SHA fixes all but whether
