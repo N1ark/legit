@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.29.3 — 2026-11-29
+
+- Settings ▸ Logs says what was slow, so a slowdown that can't be made to happen again leaves a trace: a request that took over a second of its own (not the network's) time, with the git it ran by subcommand (the slowest in full), its wait for a turn to run git, GitHub's calls, and the server stalling meanwhile; one still running after 30 s; git outside any request taking over 2 s; the server not getting to run, saying whether it was busy with its own work (and garbage collection) or held back by the system (the Mac asleep, App Nap, a busy CPU), with its memory; files changing so often that uncommitted changes are looked at only every 2 s; and, from the page, requests answered after 1.5 s (with how much of that was the server's) and the page freezing (with what had just come in).
+
 ## 0.29.2 — 2026-11-23
 
 - Operations finish sooner, with fewer git runs one after another: commits, amends and every rewrite no longer wait for old backups to be pruned (that's done once things are quiet), and the state they come back with asks git for its parts as soon as each can be asked, not once a slow `git status` is in. Removing a worktree no longer runs `git submodule foreach` when it has no submodules, and checks for changes to save meanwhile.
