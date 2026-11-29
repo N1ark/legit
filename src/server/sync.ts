@@ -308,8 +308,11 @@ export function fetchFrom(git: Git, remote: string): Promise<void> {
  * remote that default branch is on (see base.ts), for "Rebase on main": another remote that's slow, or out of
  * reach until the timeout, doesn't hold it up.
  */
-export async function fetchRemote(repo: Repo, req: { base?: unknown } = {}): Promise<{ message: string }> {
-  let remotes = (await repo.git.remotes()).names;
+export async function fetchRemote(repo: Repo, req: { base?: unknown } = {}): Promise<FetchResult> {
+  // What every ref points at, before and after: whether the fetch moved anything.
+  const refs = () => repo.git.text(['for-each-ref', '--format=%(objectname) %(refname)'], { allowFail: true });
+  const [listed, before] = await Promise.all([repo.git.remotes(), refs()]);
+  let remotes = listed.names;
   if (!remotes.length) throw new GitError('This repository has no remote to fetch from.');
   if (req.base === 'base' || req.base === 'upstreamBase') {
     const remote = req.base === 'upstreamBase' ? UPSTREAM : await remoteFor(repo.git, await repo.currentBranch());
@@ -319,8 +322,16 @@ export async function fetchRemote(repo: Repo, req: { base?: unknown } = {}): Pro
   const fetched = remotes.filter((_, i) => results[i].status === 'fulfilled');
   const failed = results.flatMap((r) => (r.status === 'rejected' ? [r.reason instanceof Error ? r.reason.message : String(r.reason)] : []));
   if (failed.length) throw new GitError((fetched.length ? `Fetched ${list(fetched)}, but:\n` : '') + failed.join('\n'));
-  // Without the state, which the page loads again anyway once the fetch is done (an operation may have changed it meanwhile).
-  return { message: `Fetched ${list(fetched)}.` };
+  // Without the state, which the page loads again when anything moved (an operation may have changed it meanwhile).
+  const [after, fetchedAt] = await Promise.all([refs(), lastFetch(repo.git)]);
+  return { message: `Fetched ${list(fetched)}.`, moved: after !== before, fetchedAt };
+}
+
+/** `fetchRemote`'s answer: whether any ref moved (else only `fetchedAt` changed in the state). */
+export interface FetchResult {
+  message: string;
+  moved: boolean;
+  fetchedAt: number | null;
 }
 
 const list = (names: string[]) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);

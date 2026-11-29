@@ -964,9 +964,13 @@ class App {
     this.fetching = true;
     this.userFetching = !background;
     this.fetchTried = Date.now();
+    let moved = true;
     try {
-      await request<{ message: string }>('/api/fetch', {});
+      const r = await request<{ moved: boolean; fetchedAt: number | null }>('/api/fetch', {});
       this.fetchError = null;
+      moved = r.moved;
+      // Nothing moved (most fetches): only when it last happened changed, so the state isn't loaded again for it.
+      if (!moved && this.repo) this.repo = { ...this.repo, fetchedAt: r.fetchedAt };
       return true;
     } catch (e) {
       this.fetchError = e instanceof Error ? e.message : String(e);
@@ -974,8 +978,7 @@ class App {
       return false;
     } finally {
       this.fetching = this.userFetching = false;
-      // The returned state may be older than one an operation applied meanwhile.
-      await this.refresh();
+      if (moved) await this.refresh();
     }
   }
 
@@ -1021,7 +1024,7 @@ class App {
    */
   private async fetchBase(which: 'base' | 'upstreamBase'): Promise<string | null> {
     try {
-      await request<{ message: string }>('/api/fetch', { base: which });
+      await request('/api/fetch', { base: which });
       return null;
     } catch (e) {
       return (this.fetchError = e instanceof Error ? e.message : String(e));

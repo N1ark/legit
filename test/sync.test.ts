@@ -60,7 +60,8 @@ test('fetch: updates remote-tracking refs and the fetch time, and fails cleanly'
   const repo = await Repo.open(dir);
   const theirs = theyPush('theirs', { t: '1\n' });
   const head = git('rev-parse', 'HEAD');
-  assert.equal((await fetchRemote(repo)).message, 'Fetched origin.');
+  const r = await fetchRemote(repo);
+  assert.deepEqual([r.message, r.moved], ['Fetched origin.', true]);
   const s = await repo.state();
   assert.equal(git('rev-parse', 'origin/main'), theirs);
   assert.equal(git('rev-parse', 'HEAD'), head);
@@ -69,8 +70,10 @@ test('fetch: updates remote-tracking refs and the fetch time, and fails cleanly'
   // A fetch that brings nothing new still counts as a fetch.
   const first = s.fetchedAt;
   await new Promise((done) => setTimeout(done, 20));
-  await fetchRemote(repo);
-  assert.ok((await repo.state()).fetchedAt! >= first);
+  const again = await fetchRemote(repo);
+  // Nothing moved: the page only takes the new fetch time, rather than loading the whole state again.
+  assert.equal(again.moved, false);
+  assert.ok(again.fetchedAt! >= first! && again.fetchedAt === (await repo.state()).fetchedAt);
 
   // Unreachable remotes fail (quickly, without prompting); no remote at all is refused.
   git('remote', 'set-url', 'origin', 'ssh://git@nonexistent.invalid/x.git');
