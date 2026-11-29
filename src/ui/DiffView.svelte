@@ -1158,35 +1158,47 @@
 
   /** File i shown as `rows` now: lines keep their highlighting (and the line being edited stays so) where they moved to. */
   function replaceRows(i: number, rows: FileRows) {
-    const before = contents[i];
-    const moved = rowMap(before, rows);
-    if (tokens[i]) tokens = { ...tokens, [i]: moveTokens(tokens[i], before, rows, moved) };
-    if (editing?.i === i) {
-      const to = (from: number) => {
-        const n = before.n[from];
-        return moved[from] >= 0 ? moved[from] : rows.n.findIndex((m, k) => m === n && !isHead(rows.kind[k]));
-      };
-      const [r, end] = [to(editing.r), to(editing.end)];
-      if (r >= 0 && end >= r) [editing.r, editing.end] = [r, end];
-      else editing = null;
+    replaceAll({ [i]: rows });
+  }
+
+  /** Each file of `next` shown as its rows now, as `replaceRows` does, all at once: the diff's laid out again once, not once per file. */
+  function replaceAll(next: Record<number, FileRows>) {
+    const t = { ...tokens };
+    for (const [k, rows] of Object.entries(next)) {
+      const i = Number(k);
+      const before = contents[i];
+      const moved = rowMap(before, rows);
+      if (t[i]) t[i] = moveTokens(t[i], before, rows, moved);
+      if (editing?.i === i) {
+        const to = (from: number) => {
+          const n = before.n[from];
+          return moved[from] >= 0 ? moved[from] : rows.n.findIndex((m, k) => m === n && !isHead(rows.kind[k]));
+        };
+        const [r, end] = [to(editing.r), to(editing.end)];
+        if (r >= 0 && end >= r) [editing.r, editing.end] = [r, end];
+        else editing = null;
+      }
+      if (span?.i === i) {
+        const [a, b, from] = [moved[span.a], moved[span.b], moved[span.from]];
+        span = a >= 0 && b >= 0 && from >= 0 ? { i, a, b, from } : null;
+      }
     }
-    if (span?.i === i) {
-      const [a, b, from] = [moved[span.a], moved[span.b], moved[span.from]];
-      span = a >= 0 && b >= 0 && from >= 0 ? { i, a, b, from } : null;
-    }
+    if (Object.keys(next).some((k) => tokens[+k])) tokens = t;
     hoverBlock = null;
-    contents = { ...contents, [i]: rows };
-    queueHighlight(i, rows);
+    contents = { ...contents, ...next };
+    for (const [k, rows] of Object.entries(next)) queueHighlight(Number(k), rows);
   }
 
   // Hiding whitespace (or showing it again) rebuilds every file loaded; the file at the top of the view stays there.
   $effect(() => {
     const ws = hideWhitespace.value;
     untrack(() => {
+      const next: Record<number, FileRows> = {};
       for (const k of Object.keys(contents)) {
         const i = Number(k);
-        if (contents[i].ws !== ws) replaceRows(i, build(i, contents[i].hunks));
+        if (contents[i].ws !== ws) next[i] = build(i, contents[i].hunks);
       }
+      if (Object.keys(next).length) replaceAll(next);
       keepHeld();
     });
   });
