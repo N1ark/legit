@@ -30,6 +30,8 @@ writeFileSync(
     mainFormat: 'module',
     output: bin,
     disableExperimentalSEAWarning: true,
+    // V8's compiled code goes in too, so a server starting doesn't compile the bundle first.
+    useCodeCache: true,
   }),
 );
 execFileSync(process.execPath, ['--build-sea', config], { stdio: 'inherit' });
