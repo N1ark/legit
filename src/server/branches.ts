@@ -429,17 +429,46 @@ export async function localBranches(repo: Repo): Promise<BranchInfo[]> {
   });
 }
 
-/** Remote-tracking branches (not `<remote>/HEAD`) that no local branch tracks or shares a name with, or all of them. */
+/** Commits' subjects and committer times (as `for-each-ref` gives them), by SHA: they never change. */
+const details = new WeakMap<Git, Map<string, { subject: string; time: number }>>();
+const DETAILS_KEPT = 200_000;
+
+/**
+ * Remote-tracking branches (not `<remote>/HEAD`) that no local branch tracks or shares a name with,
+ * or all of them, most recently committed first. Reading tens of thousands of commits' subjects
+ * takes most of the time, so only those not read before are.
+ */
 export async function remoteBranches(repo: Repo, all = false): Promise<RemoteBranchInfo[]> {
+  const git = repo.git;
   const [out, locals, names] = await Promise.all([
-    repo.git.text([
-      'for-each-ref', '--sort=-committerdate',
-      '--format=%(refname)%00%(objectname)%00%(subject)%00%(committerdate:unix)%00%(symref)',
-      'refs/remotes',
-    ]),
-    repo.git.text(['for-each-ref', '--format=%(refname:short)%00%(upstream)', 'refs/heads']),
+    git.text(['for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)', 'refs/remotes']),
+    git.text(['for-each-ref', '--format=%(refname:short)%00%(upstream)', 'refs/heads']),
     remotes(repo),
   ]);
+  let known = details.get(git);
+  if (!known) details.set(git, (known = new Map()));
+  const refs = out
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => line.split('\0'))
+    .filter(([, , symref]) => !symref)
+    .map(([ref, sha]) => ({ ref, sha }));
+  const missing = refs.filter((r) => !known.has(r.sha));
+  if (missing.length) {
+    const read = await git.text([
+      'for-each-ref', '--format=%(refname)%00%(objectname)%00%(subject)%00%(committerdate:unix)',
+      ...(missing.length > 1000 ? ['refs/remotes'] : missing.map((r) => r.ref)),
+    ]);
+    const now = new Map<string, string>();
+    for (const line of read.split('\n')) {
+      const [ref, sha, subject, time] = line.split('\0');
+      if (!sha) continue;
+      known.set(sha, { subject, time: Number(time) });
+      now.set(ref, sha);
+    }
+    // One that moved meanwhile is listed where it is now.
+    for (const r of missing) if (!known.has(r.sha) && now.has(r.ref)) r.sha = now.get(r.ref)!;
+  }
   const local = new Set<string>();
   for (const line of locals.split('\n').filter(Boolean)) {
     const [name, upstream] = line.split('\0');
@@ -447,15 +476,17 @@ export async function remoteBranches(repo: Repo, all = false): Promise<RemoteBra
     if (upstream) local.add(upstream);
   }
   const list: RemoteBranchInfo[] = [];
-  for (const line of out.split('\n').filter(Boolean)) {
-    const [ref, sha, subject, time, symref] = line.split('\0');
+  for (const { ref, sha } of refs) {
     const remote = names.find((r) => ref.startsWith(`refs/remotes/${r}/`));
-    if (symref || !remote) continue;
+    const d = known.get(sha);
+    if (!remote || !d) continue;
     const name = ref.slice(`refs/remotes/${remote}/`.length);
     if (name === 'HEAD' || (!all && (local.has(ref) || local.has(name)))) continue;
-    list.push({ ref, remote, name, sha, subject, time: Number(time) });
+    list.push({ ref, remote, name, sha, subject: d.subject, time: d.time });
   }
-  return list;
+  while (known.size > Math.max(DETAILS_KEPT, 2 * refs.length)) known.delete(known.keys().next().value!);
+  // As `--sort=-committerdate` does: ties by name.
+  return list.sort((a, b) => b.time - a.time || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0));
 }
 
 /** Create a local branch tracking a remote one and switch to it (`git switch --track`). */

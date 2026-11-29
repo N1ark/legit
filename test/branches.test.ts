@@ -266,6 +266,28 @@ test('remote branches: list the untracked ones, check one out, delete one only a
   void st;
 });
 
+test('remote branches are listed as git sorts them, newest commit first, and follow a fetch', async () => {
+  commit('base', { f: '1\n' });
+  t.remote();
+  git('push', '-q', '-u', 'origin', 'main');
+  // The same commit (so the same time) under several names, and newer ones.
+  git('push', '-q', 'origin', 'main:z', 'main:a', 'main:m');
+  commit('newer', { f: '2\n' });
+  git('push', '-q', 'origin', 'HEAD:n2', 'HEAD:n1');
+  git('fetch', '-q');
+  git('remote', 'set-head', 'origin', 'main');
+  const repo = await Repo.open(dir());
+  const asGit = () =>
+    git('for-each-ref', '--sort=-committerdate', '--format=%(refname)|%(subject)', 'refs/remotes').split('\n').filter((l) => !/\/(HEAD|main)\|/.test(l));
+  const listed = async () => (await remoteBranches(repo)).map((b) => `${b.ref}|${b.subject}`);
+  assert.deepEqual(await listed(), asGit());
+  commit('newest', { f: '3\n' });
+  git('push', '-q', 'origin', 'HEAD:a');
+  git('fetch', '-q');
+  assert.deepEqual(await listed(), asGit());
+  assert.equal((await listed())[0], 'refs/remotes/origin/a|newest');
+});
+
 test('change what a branch tracks: the push info follows, and pushes go there under its name', async () => {
   commit('base', { f: '1\n' });
   const origin = t.remote();
