@@ -9,6 +9,7 @@
 import type { Grammar, Token, TokenStream } from 'prismjs';
 import type { HunkData } from '../../shared/types.ts';
 import { BUILTIN, LANGS, highlightable, language } from './languages.ts';
+import { memoize } from './prism-memo.ts';
 
 type Prism = typeof import('prismjs');
 
@@ -99,6 +100,8 @@ async function highlight(path: string, hunks: HunkData[], syntax?: string) {
     const P = await core();
     const grammar = P.languages[lang];
     if (!grammar) return null;
+    // Each time: loading another grammar can replace parts of this one.
+    memoize(grammar);
     tokenizeSide = (lines) => tokenizeLines(P, lines, grammar);
   }
 
