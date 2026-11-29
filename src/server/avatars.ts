@@ -6,7 +6,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { githubToken } from './gh/client.ts';
+import { githubToken, tlsReady } from './gh/client.ts';
 import type { Git } from './git.ts';
 import { githubRepo as repoOf } from './github.ts';
 
@@ -62,7 +62,8 @@ async function githubRepo(git: Git): Promise<string | null> {
 /** undefined: couldn't ask (rate limit, network); null: GitHub doesn't know this email. */
 async function lookup(repo: string, email: string): Promise<string | null | undefined> {
   if (Date.now() < limitedUntil) return undefined;
-  const t = await githubToken();
+  // fetch() connects over TLS: once the system's certificates are in (see tlsReady), so the server isn't held up.
+  const [t] = await Promise.all([githubToken(), tlsReady()]);
   try {
     const res = await fetch(
       `https://api.github.com/repos/${repo}/commits?author=${encodeURIComponent(email)}&per_page=1`,
