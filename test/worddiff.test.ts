@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { markSegments } from '../src/ui/lib/find.ts';
 import { buildRows } from '../src/ui/lib/rows.ts';
-import { changedSpans, cutWords, pairLines, tokenize, wordDiff } from '../src/ui/lib/worddiff.ts';
+import { changedSpans, cutWords, overlap, pairLines, tokenize, wordDiff } from '../src/ui/lib/worddiff.ts';
 
 const pieces = (s: string, at: number[]) => Array.from({ length: at.length / 2 }, (_, k) => s.slice(at[2 * k], at[2 * k + 1]));
 
@@ -41,6 +41,33 @@ test('pairing lines: by similarity, in order, by position for big blocks of equa
   const big = Array.from({ length: 30 }, (_, k) => `line ${k}`);
   assert.equal(pairLines(big, big).length, 30);
   assert.deepEqual(pairLines(big, big.slice(1)), []);
+});
+
+test('pairing lines: the best in-order pairing by the overlap of their words', () => {
+  const reference = (removed: string[], added: string[]): [number, number][] => {
+    const [m, n] = [removed.length, added.length];
+    const sim = (i: number, j: number) => {
+      const s = overlap(tokenize(removed[i]), tokenize(added[j]));
+      return s >= 0.5 ? s : 0;
+    };
+    const best = Array.from({ length: m + 1 }, () => new Float64Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) for (let j = n - 1; j >= 0; j--) best[i][j] = Math.max(sim(i, j) ? sim(i, j) + best[i + 1][j + 1] : 0, best[i + 1][j], best[i][j + 1]);
+    const out: [number, number][] = [];
+    for (let i = 0, j = 0; i < m && j < n; ) {
+      if (sim(i, j) && best[i][j] === sim(i, j) + best[i + 1][j + 1]) out.push([i++, j++]);
+      else if (best[i + 1][j] >= best[i][j + 1]) i++;
+      else j++;
+    }
+    return out;
+  };
+  let s = 5;
+  const r = (n: number) => Math.floor(((s = (s * 1103515245 + 12345) % 2 ** 31) / 2 ** 31) * n);
+  const line = () => Array.from({ length: r(6) }, () => ['a', 'bb', 'a.b', '(x)', ' ', '\t', 'é', 'x_1', '+=', 'bb bb'][r(10)]).join(r(2) ? ' ' : '');
+  for (let round = 0; round < 1000; round++) {
+    const removed = Array.from({ length: r(6) }, line);
+    const added = Array.from({ length: r(6) }, line);
+    assert.deepEqual(pairLines(removed, added), reference(removed, added), JSON.stringify([removed, added]));
+  }
 });
 
 test('cutting runs at changed words keeps their highlighting, and find cuts them further', () => {
