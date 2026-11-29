@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, beforeEach, test } from 'node:test';
@@ -694,6 +694,25 @@ test('old safety refs are pruned, recent and unrelated ones are kept', async () 
     `refs/legit/backups/main/${now - day}-edit`,
     'refs/legit/backups/main/mine',
   ]);
+});
+
+test('files only touched (their stat data out of date) count as unchanged: nothing is put aside, and HEAD moves over them', async () => {
+  commit('one', { f: '1\n', g: 'g\n' });
+  const two = commit('two', { f: '2\n' });
+  // Touched since the index last looked, contents as they were.
+  const touch = () => {
+    const later = new Date(Date.now() + 60_000);
+    for (const f of ['f', 'g']) utimesSync(join(dir, f), later, later);
+  };
+  touch();
+  const repo = await Repo.open(dir);
+  await repo.drop({ shas: [two] });
+  assert.deepEqual(log(), ['one']);
+  assert.equal(read('f'), '1\n');
+  touch();
+  assert.equal(await autostash(repo, 'test'), false);
+  assert.equal(git('stash', 'list'), '');
+  assert.equal(git('status', '--porcelain'), '');
 });
 
 test('a prune with nothing due skips looking, yet prunes each ref as soon as it would have', async () => {

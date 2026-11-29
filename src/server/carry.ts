@@ -17,9 +17,11 @@ const AUTOSTASH = 'legit-autostash';
 
 const refresh = (git: Git) => git.run(['update-index', '-q', '--refresh'], { allowFail: true });
 
-/** `git stash create`: a stash of the tracked changes, staged and not, without touching anything. Null when there are none. */
+/**
+ * `git stash create`: a stash of the tracked changes, staged and not, without touching anything. Null when there are none.
+ * It refreshes the index's stat data first itself, so a file only touched isn't taken for changed.
+ */
 async function snapshot(git: Git): Promise<string | null> {
-  await refresh(git);
   return (await git.text(['stash', 'create'], { allowFail: true })) || null;
 }
 
@@ -128,13 +130,20 @@ export async function moveWork(repo: Repo, from: string, to: string, label: stri
   return conflictsBack(repo, kept);
 }
 
-/** `git stash push` of the tracked changes only (untracked files stay where they are). Returns the stash. */
-export async function pushTracked(repo: Repo, label: string): Promise<string> {
+/**
+ * `git stash push` of the tracked changes only (untracked files stay where they are). Returns the stash;
+ * with `none`, null when there were no changes to put aside (as `stash create` would say).
+ */
+export async function pushTracked(repo: Repo, label: string): Promise<string>;
+export async function pushTracked(repo: Repo, label: string, none: true): Promise<string | null>;
+export async function pushTracked(repo: Repo, label: string, none = false): Promise<string | null> {
   const git = repo.git;
   const branch = await repo.currentBranch();
   const before = await git.resolve('refs/stash');
   const r = await git.run(['stash', 'push', '-m', `legit: your changes before ${label}${branch ? ` on ${branch}` : ''}`], { allowFail: true });
   const after = await git.resolve('refs/stash');
+  // It went through without adding a stash: there was nothing to put aside.
+  if (none && r.code === 0 && after === before) return null;
   if (r.code !== 0 || !after || after === before) throw new GitError(`Couldn't put your uncommitted changes aside; nothing was changed.\n${r.err.trim()}`);
   return after;
 }
@@ -156,8 +165,9 @@ async function conflictsBack(repo: Repo, sha: string, ok = 'Your uncommitted cha
  */
 export async function autostash(repo: Repo, label: string): Promise<boolean> {
   const git = repo.git;
-  if (!(await snapshot(git))) return false;
-  const sha = await pushTracked(repo, label);
+  // Pushed straight away, rather than looked for first: git says when there's nothing to push.
+  const sha = await pushTracked(repo, label, true);
+  if (!sha) return false;
   await writeFile(join(git.gitDir, AUTOSTASH), sha);
   return true;
 }
