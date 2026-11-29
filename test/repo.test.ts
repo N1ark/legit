@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, beforeEach, test } from 'node:test';
 import { fromUtf8, toUtf8 } from '../src/server/git.ts';
 import { Repo } from '../src/server/repo.ts';
+import { commitDiff } from '../src/server/diff.ts';
 import { abortOp } from '../src/server/sync.ts';
 import { autostash, restoreAutostash } from '../src/server/carry.ts';
+import { MAX_AGE_MS, MAX_COUNT, pruneRefs } from '../src/server/retention.ts';
 import { existsSync } from 'node:fs';
 
 let dir = '';
@@ -35,6 +37,30 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'legit-test-'));
   dirs.push(dir);
   git('init', '-q', '-b', 'main');
+});
+
+test("a rewritten commit's diff, kept from before (rewording, squashing what the squash view showed), is the one git gives", async () => {
+  commit('one', { f: '1\n' });
+  const b = commit('two', { f: '2\n', g: 'g\n' });
+  const c = commit('three', { g: 'h\n', h: 'new\n' });
+  const d = commit('four', { f: '4\n' });
+  const repo = await Repo.open(dir);
+  const files = (x: { files: unknown[] }) => JSON.stringify(x.files);
+  await Promise.all([repo.diff(c), repo.diff(d), repo.diff(`q${c}-${b}`)]);
+  // Rewording two: three and four keep their files and their parents' files.
+  let r = await repo.edit({ sha: b, subject: 'two!', body: '', coauthors: [], author: { name: 'Ann', email: 'ann@x.org' } });
+  for (const [old, now] of [[c, r.renamed[c]], [d, r.renamed[d]]]) {
+    const got = await repo.diff(now);
+    assert.equal(got.sha, now);
+    assert.equal(files(got), files(await commitDiff(repo.git, now)));
+    assert.equal(files(got), files(await repo.diff(old)));
+  }
+  await repo.undo();
+  r = await repo.squash({ shas: [c, b], subject: 'two and three', body: '', coauthors: [] });
+  const squashed = r.renamed[b];
+  const got = await repo.diff(squashed);
+  assert.equal(got.sha, squashed);
+  assert.equal(files(got), files(await commitDiff(repo.git, squashed)));
 });
 
 test('edit message, author and co-authors of an old commit', async () => {
@@ -728,6 +754,52 @@ test('old safety refs are pruned, recent and unrelated ones are kept', async () 
     `refs/legit/backups/main/${now - day}-edit`,
     'refs/legit/backups/main/mine',
   ]);
+});
+
+test('files only touched (their stat data out of date) count as unchanged: nothing is put aside, and HEAD moves over them', async () => {
+  commit('one', { f: '1\n', g: 'g\n' });
+  const two = commit('two', { f: '2\n' });
+  // Touched since the index last looked, contents as they were.
+  const touch = () => {
+    const later = new Date(Date.now() + 60_000);
+    for (const f of ['f', 'g']) utimesSync(join(dir, f), later, later);
+  };
+  touch();
+  const repo = await Repo.open(dir);
+  await repo.drop({ shas: [two] });
+  assert.deepEqual(log(), ['one']);
+  assert.equal(read('f'), '1\n');
+  touch();
+  assert.equal(await autostash(repo, 'test'), false);
+  assert.equal(git('stash', 'list'), '');
+  assert.equal(git('status', '--porcelain'), '');
+});
+
+test('a prune with nothing due skips looking, yet prunes each ref as soon as it would have', async () => {
+  const a = commit('one', { f: '1\n' });
+  const day = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const refs = () => git('for-each-ref', '--format=%(refname)', 'refs/legit').split('\n').filter(Boolean).sort();
+  const dirOf = (n: number) => `refs/legit/backups/b${n}`;
+  // A directory with room for two more, another one whose oldest is due in a day.
+  const lines = [];
+  for (let i = 0; i < MAX_COUNT - 2; i++) lines.push(`create ${dirOf(1)}/${now - 1000 + i}-edit ${a}`);
+  lines.push(`create ${dirOf(2)}/${now - MAX_AGE_MS + day}-edit ${a}`);
+  execFileSync('git', ['update-ref', '--stdin'], { cwd: dir, env, input: lines.join('\n') + '\n' });
+  const repo = await Repo.open(dir);
+  const before = refs();
+  // Each prune is asked for after a ref is made: the third past the room in b1 is over the limit, and pruned.
+  for (let i = 0; i < 3; i++) {
+    git('update-ref', `${dirOf(1)}/${now + i}-edit`, a);
+    await pruneRefs(repo.git, now + i);
+  }
+  assert.equal(git('for-each-ref', '--format=%(refname)', dirOf(1)).split('\n').length, MAX_COUNT);
+  assert.ok(!refs().includes(before[0]), 'the oldest of b1 is pruned');
+  // b2's goes once it's two weeks old.
+  await pruneRefs(repo.git, now + day / 2);
+  assert.ok(refs().some((r) => r.startsWith(dirOf(2))));
+  await pruneRefs(repo.git, now + day + 1);
+  assert.ok(!refs().some((r) => r.startsWith(dirOf(2))));
 });
 
 test('dropping nothing is refused, changing nothing', async () => {

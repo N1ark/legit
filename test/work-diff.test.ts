@@ -128,7 +128,7 @@ test('watched, a look at uncommitted changes is given again until a change is se
   let looks = 0;
   const run = repo.run.bind(repo);
   repo.run = (args: string[], opts?: RunOpts) => {
-    if (args[0] === 'status' || args.includes('--others')) looks++;
+    if (args.includes('status') || args.includes('--others')) looks++;
     return run(args, opts);
   };
   const counts = async () => (await workCounts(repo)).counts;

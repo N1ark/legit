@@ -44,8 +44,12 @@ async function picks(git: Git, shas: unknown, onto: string, where: string): Prom
   if (!Array.isArray(shas) || !shas.length || !shas.every((s) => typeof s === 'string' && /^[0-9a-f]{4,64}$/.test(s))) {
     throw new GitError('Pick some commits first.');
   }
+  // A full SHA of a commit is itself: those are looked up in one read, rather than a process each.
+  const known = await git.readObjects(shas.filter((s: string) => s.length === git.emptyTree.length));
   const full = await Promise.all(
-    shas.map((s: string) => git.text(['rev-parse', '-q', '--verify', `${s}^{commit}`], { allowFail: true })),
+    shas.map((s: string) =>
+      known.get(s)?.type === 'commit' ? s : git.text(['rev-parse', '-q', '--verify', `${s}^{commit}`], { allowFail: true }),
+    ),
   );
   if (full.some((s) => !s)) throw new GitError("Some of those commits don't exist (any more); refresh. Nothing was changed.");
   const want = new Set(full);
@@ -63,12 +67,14 @@ async function picks(git: Git, shas: unknown, onto: string, where: string): Prom
 /** `commits` replayed onto `onto` in memory; commits whose changes are already there are dropped. Throws on a conflict. */
 async function replay(repo: Repo, commits: RawCommit[], onto: string) {
   const git = repo.git;
-  const committer = await git.committerIdent();
+  const committer = await repo.committer();
   const merger = git.merger();
   let parent = onto;
   let parentTree = await git.treeOf(onto);
   const out: string[] = [];
   let dropped = 0;
+  // Many commits are written as one pack.
+  git.packNext();
   try {
     for (const c of commits) {
       const tree = await repo.pickOrThrow(merger, await git.treeOf(c.parents[0] ?? null), parentTree, c);
@@ -126,7 +132,7 @@ export function copyTo(repo: Repo, req: { shas: string[]; branch: string }): Pro
     await repo.moveRef(ref, old, r.tip, 'cherry-pick');
     await repo.record({ label: `copy to ${name}`, before: old, after: r.tip, ref });
     return done(repo, `Copied ${plural(r.out.length, 'commit')} to ${name}${r.skipped}.`);
-  });
+  }, { commits: true });
 }
 
 /**
@@ -175,5 +181,5 @@ export function cherryPick(repo: Repo, req: { shas: string[] }): Promise<SyncRes
     }
     await repo.record({ label: 'cherry-pick', before: head, after });
     return done(repo, `Cherry-picked ${plural(commits.length, 'commit')} onto ${here}.${back}`, [after]);
-  });
+  }, { commits: true });
 }
