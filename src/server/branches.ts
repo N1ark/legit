@@ -6,7 +6,7 @@
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { BranchInfo, CreateBranchRequest, DeleteBranchesResult, DeletedBranch, OpResult, RemoteBranchInfo } from '../shared/types.ts';
-import { type Git, GitError } from './git.ts';
+import { type Git, GitError, MAX_RUNNING } from './git.ts';
 import type { Repo } from './repo.ts';
 import { baseBranch } from './base.ts';
 import { pushTracked, reapply } from './carry.ts';
@@ -348,7 +348,21 @@ export function unsetUpstream(repo: Repo, req: { branch: string }): Promise<OpRe
 
 /** How far branches were from their upstreams (`upstream:track`), by `<history> <sha> <upstream sha>`: it only depends on those. */
 const tracks = new WeakMap<Git, Map<string, string>>();
-const TRACKS_KEPT = 5000;
+/** Counts on their way, by the same key: the list asked for again meanwhile waits for them rather than counting again. */
+const counting = new WeakMap<Git, Map<string, Promise<string | undefined>>>();
+const TRACKS_KEPT = 50_000;
+/** Gits counting at once, leaving turns for what's on screen meanwhile. */
+const COUNTERS = Math.max(1, Math.floor(MAX_RUNNING / 2));
+/**
+ * Branches to count, at least, per git counting them. A git reads each commit once for all the
+ * branches it counts (those far from their upstreams mostly walk the same old history), so they're
+ * shared among a few gits rather than many.
+ */
+const PER_GIT = 32;
+/** Branches counted per git at most, so the command line stays short. */
+const PER_RUN = 1000;
+/** Branches tracking the same tip, at least, to count them in one walk (see `countPairs`). */
+const SHARED = 32;
 
 /** Changes when deepening a shallow clone (or grafts) changes what history a commit has. */
 async function historyStamp(git: Git) {
@@ -362,59 +376,172 @@ async function branchTips(git: Git): Promise<Map<string, string>> {
   return new Map(out.split('\n').map((line) => line.split('\0') as [string, string]));
 }
 
-/** `upstream`'s tip, or null when it's gone; one outside refs/heads and refs/remotes (a fetch refspec of its own) is looked up alone. */
-const tipOf = (git: Git, tips: Map<string, string>, upstream: string) =>
-  tips.get(upstream) ?? (/^refs\/(heads|remotes)\//.test(upstream) ? null : git.resolve(upstream));
+/**
+ * The tips of `upstreams` (null when gone), by name: read from their files, rather than listing
+ * every remote-tracking branch (with thousands, that takes longer than the rest of the list). When
+ * only git can say (a reftable), they're listed at once; one outside refs/heads and refs/remotes (a
+ * fetch refspec of its own) is looked up alone.
+ */
+async function upstreamTips(git: Git, upstreams: Iterable<string>): Promise<Map<string, string | null>> {
+  const names = [...new Set(upstreams)];
+  const read = await Promise.all(names.map((u) => git.readRef(u)));
+  let listed: Promise<Map<string, string>> | null = null;
+  const tips = await Promise.all(
+    names.map(async (u, k): Promise<string | null> => {
+      if (!/^refs\/(heads|remotes)\//.test(u)) return git.resolve(u);
+      return read[k] !== undefined ? read[k] : ((await (listed ??= branchTips(git))).get(u) ?? null);
+    }),
+  );
+  return new Map(names.map((u, k) => [u, tips[k]]));
+}
+
+interface Pair {
+  ref: string;
+  sha: string;
+  upstream: string;
+  tip: string;
+}
+
+/** "ahead 2, behind 1", as `upstream:track,nobracket` says it. */
+const trackText = (ahead: number, behind: number) => [ahead && `ahead ${ahead}`, behind && `behind ${behind}`].filter(Boolean).join(', ');
+
+/**
+ * Count how far each branch is from its upstream, keeping each count by its two tips (`keep`);
+ * returns each one's count, by ref. Many branches tracking the same tip (main, say) are counted
+ * in one walk, `%(ahead-behind)` against it (for a few, walking each one's own way is quicker);
+ * the others by `upstream:track`, shared among a few gits (see `PER_GIT`). `COUNTERS` gits run at once.
+ */
+function countPairs(git: Git, pairs: Pair[], keep: (p: Pair, track: string) => void): Map<string, Promise<string | undefined>> {
+  const byTip = new Map<string, Pair[]>();
+  for (const p of pairs) {
+    const group = byTip.get(p.tip);
+    if (group) group.push(p);
+    else byTip.set(p.tip, [p]);
+  }
+  const groups = [...byTip].filter(([, group]) => group.length >= SHARED);
+  const lone = [...byTip.values()].filter((group) => group.length < SHARED).flat();
+
+  // Counted against `tip` itself, for the branch tip printed with it: the count is theirs.
+  const walk = (tip: string) => async (chunk: Map<string, Pair>) => {
+    const out = await git.text(['for-each-ref', `--format=%(refname)%00%(objectname)%00%(ahead-behind:${tip})`, ...chunk.keys()]);
+    const got = new Map<string, string>();
+    for (const line of out.split('\n')) {
+      const [ref, sha, counts = ''] = line.split('\0');
+      const p = chunk.get(ref);
+      const [ahead, behind] = counts.split(' ').map(Number);
+      if (!p || !Number.isInteger(ahead) || !Number.isInteger(behind)) continue;
+      const t = trackText(ahead, behind);
+      got.set(ref, t);
+      if (sha === p.sha) keep(p, t);
+    }
+    return got;
+  };
+  const track = async (chunk: Map<string, Pair>) => {
+    const out = await git.text(['for-each-ref', '--format=%(refname)%00%(objectname)%00%(upstream:track,nobracket)', ...chunk.keys()]);
+    // Git reads both tips again to count: a count is kept only if neither moved meanwhile, so it's theirs.
+    const after = await upstreamTips(git, [...chunk.keys(), ...[...chunk.values()].map((p) => p.upstream)]);
+    const got = new Map<string, string>();
+    for (const line of out.split('\n')) {
+      const [ref, sha, t = ''] = line.split('\0');
+      const p = chunk.get(ref);
+      if (!p) continue;
+      got.set(ref, t);
+      if (sha === p.sha && after.get(ref) === p.sha && after.get(p.upstream) === p.tip) keep(p, t);
+    }
+    return got;
+  };
+
+  const jobs: { chunk: Map<string, Pair>; count: (chunk: Map<string, Pair>) => Promise<Map<string, string>> }[] = [];
+  const add = (list: Pair[], count: (chunk: Map<string, Pair>) => Promise<Map<string, string>>) => {
+    for (let k = 0; k < list.length; k += PER_RUN) jobs.push({ chunk: new Map(list.slice(k, k + PER_RUN).map((p) => [p.ref, p])), count });
+  };
+  for (const [tip, group] of groups) add(group, walk(tip));
+  const gits = Math.min(COUNTERS, Math.ceil(lone.length / PER_GIT));
+  for (let n = 0; n < gits; n++) add(lone.filter((_, k) => k % gits === n), track);
+
+  const counts = new Map<string, Promise<string | undefined>>();
+  const done = jobs.map(({ chunk }) => {
+    const d = Promise.withResolvers<Map<string, string>>();
+    for (const ref of chunk.keys()) {
+      const c = d.promise.then((got) => got.get(ref));
+      c.catch(() => {});
+      counts.set(ref, c);
+    }
+    return d;
+  });
+  let next = 0;
+  const worker = async () => {
+    for (let k; (k = next++) < jobs.length; ) await jobs[k].count(jobs[k].chunk).then(done[k].resolve, done[k].reject);
+  };
+  for (let n = 0; n < Math.min(COUNTERS, jobs.length); n++) void worker();
+  return counts;
+}
 
 /**
  * Local branches, most recently committed first. Counting how far each is from its upstream is
- * most of the work, so git only counts the pairs of tips it hasn't counted before, all at once.
+ * most of the work, so git only counts the pairs of tips it hasn't counted before. Those still
+ * being counted after `patience` ms are listed as `counting`, without their count yet.
  */
-export async function localBranches(repo: Repo): Promise<BranchInfo[]> {
+export async function localBranches(repo: Repo, patience = Infinity): Promise<BranchInfo[]> {
   const git = repo.git;
-  const [out, all, stamp] = await Promise.all([
+  const [out, stamp] = await Promise.all([
     git.text([
       'for-each-ref', '--sort=-committerdate',
       '--format=%(refname)%00%(objectname)%00%(subject)%00%(committerdate:unix)%00%(upstream)%00%(upstream:short)%00%(worktreepath)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(HEAD)',
       'refs/heads',
     ]),
-    branchTips(git),
     historyStamp(git),
   ]);
-  const rows = await Promise.all(
-    out.split('\n').filter(Boolean).map(async (line) => {
-      const [ref, sha, subject, time, upstream, short, worktree, remote, remoteRef, head] = line.split('\0');
-      const tip = upstream ? await tipOf(git, all, upstream) : null;
-      return { ref, sha, subject, time, upstream, tip, short, worktree, remote, remoteRef, head };
-    }),
-  );
+  const listed = out.split('\n').filter(Boolean).map((line) => {
+    const [ref, sha, subject, time, upstream, short, worktree, remote, remoteRef, head] = line.split('\0');
+    return { ref, sha, subject, time, upstream, short, worktree, remote, remoteRef, head };
+  });
+  // A local upstream's tip is listed here already.
+  const local = new Map(listed.map((r) => [r.ref, r.sha]));
+  const tips = await upstreamTips(git, listed.filter((r) => r.upstream && !local.has(r.upstream)).map((r) => r.upstream));
+  const rows = listed.map((r) => ({ ...r, tip: r.upstream ? (local.get(r.upstream) ?? tips.get(r.upstream) ?? null) : null }));
   let known = tracks.get(git);
   if (!known) tracks.set(git, (known = new Map()));
-  const key = (sha: string, tip: string) => `${stamp} ${sha} ${tip}`;
+  let flying = counting.get(git);
+  if (!flying) counting.set(git, (flying = new Map()));
+  const key = (p: { sha: string; tip: string }) => `${stamp} ${p.sha} ${p.tip}`;
+  const keep = (p: Pair, t: string) => {
+    known.set(key(p), t);
+    if (known.size > TRACKS_KEPT) known.delete(known.keys().next().value!);
+  };
 
   const track = new Map<string, string>();
-  const missing = new Map<string, (typeof rows)[number]>();
+  const waiting = new Map<string, Promise<string | undefined>>();
+  const fresh: Pair[] = [];
   for (const r of rows) {
-    const t = r.tip ? known.get(key(r.sha, r.tip)) : undefined;
+    if (!r.tip) continue;
+    const p = { ref: r.ref, sha: r.sha, upstream: r.upstream, tip: r.tip };
+    const t = known.get(key(p));
     if (t !== undefined) track.set(r.ref, t);
-    else if (r.tip) missing.set(r.ref, r);
+    else if (flying.has(key(p))) waiting.set(r.ref, flying.get(key(p))!);
+    else fresh.push(p);
   }
-  if (missing.size) {
-    const counted = await git.text([
-      'for-each-ref', '--format=%(refname)%00%(objectname)%00%(upstream:track,nobracket)',
-      ...(missing.size > rows.length / 2 ? ['refs/heads'] : missing.keys()),
-    ]);
-    // Git reads both tips again to count: a count is kept only if neither moved meanwhile, so it's theirs.
-    const after = await branchTips(git);
-    for (const line of counted.split('\n')) {
-      const [ref, sha, t = ''] = line.split('\0');
-      const r = missing.get(ref);
-      if (!r) continue;
-      track.set(ref, t);
-      if (sha === r.sha && after.get(ref) === r.sha && (await tipOf(git, after, r.upstream)) === r.tip) {
-        known.set(key(r.sha, r.tip!), t);
-        if (known.size > TRACKS_KEPT) known.delete(known.keys().next().value!);
-      }
+  const counts = countPairs(git, fresh, keep);
+  for (const p of fresh) {
+    const [k, c] = [key(p), counts.get(p.ref)!];
+    waiting.set(p.ref, c);
+    flying.set(k, c);
+    c.finally(() => flying.get(k) === c && flying.delete(k)).catch(() => {});
+  }
+  const pending = new Set(waiting.keys());
+  if (waiting.size) {
+    const all = Promise.all(
+      [...waiting].map(async ([ref, c]) => {
+        const t = await c;
+        if (t !== undefined) track.set(ref, t);
+        pending.delete(ref);
+      }),
+    );
+    if (patience === Infinity) await all;
+    else {
+      all.catch(() => {});
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([all, new Promise((done) => (timer = setTimeout(done, patience)))]).finally(() => clearTimeout(timer));
     }
   }
 
@@ -424,7 +551,7 @@ export async function localBranches(repo: Repo): Promise<BranchInfo[]> {
     const t = r.upstream && !r.tip ? 'gone' : track.get(r.ref);
     return {
       name: r.ref.slice('refs/heads/'.length), sha: r.sha, subject: r.subject, time: Number(r.time), upstream: r.short || null, tracking,
-      track: t || null, current: here, worktree: !here && r.worktree ? r.worktree : null,
+      track: t || null, current: here, worktree: !here && r.worktree ? r.worktree : null, ...(pending.has(r.ref) ? { counting: true } : {}),
     };
   });
 }

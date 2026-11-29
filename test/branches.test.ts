@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { chmodSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  checkoutRemote, createBranch, deleteBranch, deleteBranches, deleteRemoteBranch, deleteRemoteBranches, deletedBranches, remoteBranches,
-  renameBranch, restoreBranch, setUpstream, unsetUpstream,
+  checkoutRemote, createBranch, deleteBranch, deleteBranches, deleteRemoteBranch, deleteRemoteBranches, deletedBranches, localBranches,
+  remoteBranches, renameBranch, restoreBranch, setUpstream, unsetUpstream,
 } from '../src/server/branches.ts';
 import { Repo } from '../src/server/repo.ts';
+import type { BranchInfo } from '../src/shared/types.ts';
 import { abortOp } from '../src/server/sync.ts';
 import { setup } from './util.ts';
 
@@ -361,6 +362,50 @@ test('the branch list says how far each branch is from its upstream, as git does
   git('update-ref', '-d', 'refs/remotes/origin/main');
   assert.deepEqual(await tracks(), { main: 'gone', feature: 'gone', local: 'behind 1' });
   assert.deepEqual(await tracks(), asGit());
+});
+
+test("the branch list doesn't wait for counts that take long, and the next one has them", async () => {
+  commit('base', { f: '1\n' });
+  t.remote();
+  git('push', '-q', '-u', 'origin', 'main');
+  for (const b of ['a', 'b', 'c']) git('branch', '--track', b, 'origin/main');
+  git('switch', '-q', 'b');
+  commit('b1', { g: '1\n' });
+  git('switch', '-q', 'main');
+  commit('m1', { f: '2\n' });
+  const repo = await Repo.open(dir());
+  const tracks = (list: BranchInfo[]) => Object.fromEntries(list.map((b) => [b.name, [b.track, !!b.counting]]));
+  const quick = localBranches(repo, 0);
+  // Asked for again meanwhile: counted once, for both.
+  const full = localBranches(repo);
+  assert.deepEqual(tracks(await quick), { main: [null, true], a: [null, true], b: [null, true], c: [null, true] });
+  const asGit = { main: ['ahead 1', false], a: [null, false], b: ['ahead 1', false], c: [null, false] };
+  assert.deepEqual(tracks(await full), asGit);
+  assert.deepEqual(tracks(await localBranches(repo, 0)), asGit);
+});
+
+test('many branches tracking the same one are counted as git counts them', async () => {
+  commit('base', { f: '1\n' });
+  t.remote();
+  git('push', '-q', '-u', 'origin', 'main');
+  for (let k = 0; k < 40; k++) git('branch', '--track', `t${k}`, 'origin/main');
+  commit('m1', { f: '2\n' });
+  git('push', '-q', 'origin', 'main');
+  commit('m2', { f: '3\n' });
+  for (let k = 0; k < 40; k += 3) git('update-ref', `refs/heads/t${k}`, k % 2 ? 'main' : 'main~2');
+  git('switch', '-q', '-c', 'side', 'main~1');
+  commit('s1', { g: '1\n' });
+  git('switch', '-q', 'main');
+  git('update-ref', 'refs/heads/t1', 'side');
+  git('branch', '--set-upstream-to=origin/main', 'side');
+  const repo = await Repo.open(dir());
+  const asGit = Object.fromEntries(
+    git('for-each-ref', '--format=%(refname:short)|%(upstream:track,nobracket)', 'refs/heads').split('\n').map((l) => [l.split('|')[0], l.split('|')[1] || null]),
+  );
+  assert.deepEqual(Object.fromEntries((await repo.branches()).map((b) => [b.name, b.track])), asGit);
+  assert.equal(asGit.t1, 'ahead 1');
+  assert.equal(asGit.t3, 'ahead 1');
+  assert.equal(asGit.t0, 'behind 1');
 });
 
 test('switching with "leave my changes" stashes them, and puts them back if the switch fails', async () => {

@@ -11,6 +11,8 @@ import { Listed } from './listed.ts';
 /** The branch lists the branch picker, ⌘K and the new-worktree dialog show (see `Listed`). */
 export const lists = {
   local: new Listed<BranchInfo[]>('/api/branches'),
+  /** The same, once the branches `local` lists as `counting` are counted. */
+  counted: new Listed<BranchInfo[]>('/api/branches?wait=1'),
   /** Those no local branch tracks or shares a name with. */
   remote: new Listed<RemoteBranchInfo[]>('/api/branches/remote'),
   allRemote: new Listed<RemoteBranchInfo[]>('/api/branches/remote?all=1'),
