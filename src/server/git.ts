@@ -323,7 +323,7 @@ export class Git {
   private packing: { sha: string; type: PackType; data: Buffer }[] | null = null;
   /** Refs live in a reftable rather than files: always ask git. */
   private reftable: boolean;
-  private packed: { key: string; refs: Map<string, string> } | null = null;
+  private packed: { key: string; refs: Promise<Map<string, string>> } | null = null;
   private memos = new Map<string, Promise<unknown>>();
   private lists = new Map<string, Promise<unknown>>();
   private reader: ObjectReader;
@@ -508,14 +508,19 @@ export class Git {
     });
     if (!st) return new Map();
     const key = `${st.ino} ${st.size} ${st.mtimeMs} ${st.ctimeMs}`;
+    // Read once for the refs looked up meanwhile (thousands at once, listing branches), not once each.
     if (this.packed?.key !== key) {
-      const refs = new Map<string, string>();
-      for (const line of (await readFile(file, 'latin1')).split('\n')) {
-        if (!line || line[0] === '#' || line[0] === '^') continue;
-        const sp = line.indexOf(' ');
-        refs.set(line.slice(sp + 1).trimEnd(), line.slice(0, sp));
-      }
-      this.packed = { key, refs };
+      const refs = readFile(file, 'latin1').then((text) => {
+        const refs = new Map<string, string>();
+        for (const line of text.split('\n')) {
+          if (!line || line[0] === '#' || line[0] === '^') continue;
+          const sp = line.indexOf(' ');
+          refs.set(line.slice(sp + 1).trimEnd(), line.slice(0, sp));
+        }
+        return refs;
+      });
+      const packed = (this.packed = { key, refs });
+      refs.catch(() => this.packed === packed && (this.packed = null));
     }
     return this.packed.refs;
   }

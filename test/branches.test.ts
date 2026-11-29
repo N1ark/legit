@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { chmodSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  checkoutRemote, createBranch, deleteBranch, deleteBranches, deleteRemoteBranch, deleteRemoteBranches, deletedBranches, remoteBranches,
-  renameBranch, restoreBranch, setUpstream, unsetUpstream,
+  checkoutRemote, createBranch, deleteBranch, deleteBranches, deleteRemoteBranch, deleteRemoteBranches, deletedBranches, localBranches,
+  remoteBranches, renameBranch, restoreBranch, setUpstream, unsetUpstream,
 } from '../src/server/branches.ts';
 import { Repo } from '../src/server/repo.ts';
+import type { BranchInfo } from '../src/shared/types.ts';
 import { abortOp } from '../src/server/sync.ts';
 import { setup } from './util.ts';
 
@@ -185,6 +186,22 @@ test('delete several branches: worktrees are skipped, the rest kept under Recent
   await assert.rejects(deleteBranches(repo, { branches: [] }), /Pick the branches/);
 });
 
+test("delete several branches at once: one that can't be deleted leaves the others to go, and their config goes too", async () => {
+  commit('base', { f: '1\n' });
+  for (const name of ['a', 'b', 'c']) git('branch', name);
+  git('config', 'branch.b.remote', 'origin');
+  git('config', 'branch.b.merge', 'refs/heads/b');
+  git('config', 'branch.c.remote', 'origin');
+  const repo = await Repo.open(dir());
+  // As when another git holds it.
+  write('.git/refs/heads/a.lock', '');
+  const r = await deleteBranches(repo, { branches: ['a', 'b'] });
+  assert.deepEqual([r.deleted, r.skipped.map((s) => [s.name, s.why])], [['b'], [['a', 'it changed meanwhile']]]);
+  assert.equal(git('branch', '--list', 'a', 'b'), 'a');
+  assert.deepEqual((await deletedBranches(repo)).map((d) => d.name), ['b']);
+  assert.equal(git('config', '--get-regexp', '^branch\\.').split('\n').join(' '), 'branch.c.remote origin');
+});
+
 test('delete several branches on their remotes: one that moved since the fetch is skipped', async () => {
   commit('base', { f: '1\n' });
   const remote = t.remote();
@@ -266,6 +283,28 @@ test('remote branches: list the untracked ones, check one out, delete one only a
   void st;
 });
 
+test('remote branches are listed as git sorts them, newest commit first, and follow a fetch', async () => {
+  commit('base', { f: '1\n' });
+  t.remote();
+  git('push', '-q', '-u', 'origin', 'main');
+  // The same commit (so the same time) under several names, and newer ones.
+  git('push', '-q', 'origin', 'main:z', 'main:a', 'main:m');
+  commit('newer', { f: '2\n' });
+  git('push', '-q', 'origin', 'HEAD:n2', 'HEAD:n1');
+  git('fetch', '-q');
+  git('remote', 'set-head', 'origin', 'main');
+  const repo = await Repo.open(dir());
+  const asGit = () =>
+    git('for-each-ref', '--sort=-committerdate', '--format=%(refname)|%(subject)', 'refs/remotes').split('\n').filter((l) => !/\/(HEAD|main)\|/.test(l));
+  const listed = async () => (await remoteBranches(repo)).map((b) => `${b.ref}|${b.subject}`);
+  assert.deepEqual(await listed(), asGit());
+  commit('newest', { f: '3\n' });
+  git('push', '-q', 'origin', 'HEAD:a');
+  git('fetch', '-q');
+  assert.deepEqual(await listed(), asGit());
+  assert.equal((await listed())[0], 'refs/remotes/origin/a|newest');
+});
+
 test('change what a branch tracks: the push info follows, and pushes go there under its name', async () => {
   commit('base', { f: '1\n' });
   const origin = t.remote();
@@ -339,6 +378,50 @@ test('the branch list says how far each branch is from its upstream, as git does
   git('update-ref', '-d', 'refs/remotes/origin/main');
   assert.deepEqual(await tracks(), { main: 'gone', feature: 'gone', local: 'behind 1' });
   assert.deepEqual(await tracks(), asGit());
+});
+
+test("the branch list doesn't wait for counts that take long, and the next one has them", async () => {
+  commit('base', { f: '1\n' });
+  t.remote();
+  git('push', '-q', '-u', 'origin', 'main');
+  for (const b of ['a', 'b', 'c']) git('branch', '--track', b, 'origin/main');
+  git('switch', '-q', 'b');
+  commit('b1', { g: '1\n' });
+  git('switch', '-q', 'main');
+  commit('m1', { f: '2\n' });
+  const repo = await Repo.open(dir());
+  const tracks = (list: BranchInfo[]) => Object.fromEntries(list.map((b) => [b.name, [b.track, !!b.counting]]));
+  const quick = localBranches(repo, 0);
+  // Asked for again meanwhile: counted once, for both.
+  const full = localBranches(repo);
+  assert.deepEqual(tracks(await quick), { main: [null, true], a: [null, true], b: [null, true], c: [null, true] });
+  const asGit = { main: ['ahead 1', false], a: [null, false], b: ['ahead 1', false], c: [null, false] };
+  assert.deepEqual(tracks(await full), asGit);
+  assert.deepEqual(tracks(await localBranches(repo, 0)), asGit);
+});
+
+test('many branches tracking the same one are counted as git counts them', async () => {
+  commit('base', { f: '1\n' });
+  t.remote();
+  git('push', '-q', '-u', 'origin', 'main');
+  for (let k = 0; k < 40; k++) git('branch', '--track', `t${k}`, 'origin/main');
+  commit('m1', { f: '2\n' });
+  git('push', '-q', 'origin', 'main');
+  commit('m2', { f: '3\n' });
+  for (let k = 0; k < 40; k += 3) git('update-ref', `refs/heads/t${k}`, k % 2 ? 'main' : 'main~2');
+  git('switch', '-q', '-c', 'side', 'main~1');
+  commit('s1', { g: '1\n' });
+  git('switch', '-q', 'main');
+  git('update-ref', 'refs/heads/t1', 'side');
+  git('branch', '--set-upstream-to=origin/main', 'side');
+  const repo = await Repo.open(dir());
+  const asGit = Object.fromEntries(
+    git('for-each-ref', '--format=%(refname:short)|%(upstream:track,nobracket)', 'refs/heads').split('\n').map((l) => [l.split('|')[0], l.split('|')[1] || null]),
+  );
+  assert.deepEqual(Object.fromEntries((await repo.branches()).map((b) => [b.name, b.track])), asGit);
+  assert.equal(asGit.t1, 'ahead 1');
+  assert.equal(asGit.t3, 'ahead 1');
+  assert.equal(asGit.t0, 'behind 1');
 });
 
 test('switching with "leave my changes" stashes them, and puts them back if the switch fails', async () => {

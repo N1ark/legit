@@ -187,6 +187,11 @@
     try {
       const got = await Promise.all([l.load(), r.load(), d.load(), named ? names.load() : null]);
       if (n === loads) apply(...got);
+      // How far some are from their upstreams takes longer: the list shows meanwhile, and they follow.
+      if (n === loads && got[0].some((b) => b.counting)) {
+        const counted = await lists.counted.load();
+        if (n === loads) apply(counted, got[1], got[2], got[3]);
+      }
     } catch (e) {
       if (n === loads) toast.error(e);
     }

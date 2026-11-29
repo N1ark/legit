@@ -11,7 +11,7 @@ import './gh/mock/index.ts';
 import { githubRoute, warmGithub } from './gh/routes.ts';
 import {
   checkoutRemote, createBranch, deleteBranch, deleteRemoteBranch, deletedBranches, remoteBranches, renameBranch, restoreBranch,
-  deleteBranches, deleteRemoteBranches, remotes, setUpstream, unsetUpstream,
+  deleteBranches, deleteRemoteBranches, localBranches, remotes, setUpstream, unsetUpstream,
 } from './branches.ts';
 import { stash, stashApply, stashDrop, stashPop, stashes } from './stash.ts';
 import { discard, discarded, restoreDiscarded } from './discard.ts';
@@ -550,7 +550,8 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     if (path === '/api/commits') return send(res, 200, await repo.commitList());
     if (path === '/api/backups') return send(res, 200, await repo.backups());
     if (path === '/api/discarded') return send(res, 200, await discarded(repo.git));
-    if (path === '/api/branches') return send(res, 200, await repo.branches());
+    // Counts that take long come with `?wait=1`, asked for once the list shows (see `localBranches`).
+    if (path === '/api/branches') return send(res, 200, await localBranches(repo, query.get('wait') === '1' ? Infinity : 250));
     if (path === '/api/branches/remote') return send(res, 200, await remoteBranches(repo, query.get('all') === '1'));
     if (path === '/api/branches/commits') return send(res, 200, await branchCommits(repo, query.get('branch') ?? ''));
     if (path === '/api/branches/deleted') return send(res, 200, await deletedBranches(repo));

@@ -332,6 +332,8 @@ export interface BranchInfo {
   tracking: { remote: string; branch: string } | null;
   /** e.g. "ahead 2, behind 1" or "gone". */
   track: string | null;
+  /** Its `track` is still being counted (see `/api/branches`). */
+  counting?: boolean;
   current: boolean;
   /** The other worktree it's checked out in, if any (it can't be switched to here). */
   worktree: string | null;

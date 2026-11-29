@@ -10,7 +10,6 @@ import { DIFF_ARGS, parseDiff, sortFiles } from './diff.ts';
 import { type Git, GitError, toUtf8 } from './git.ts';
 import type { Repo } from './repo.ts';
 import { mergeIntoWork } from './carry.ts';
-import { pruneRefs } from './retention.ts';
 import { type StashNote, changedPaths, removeStashNote, unmergedPaths, writeStashNote } from './sync.ts';
 
 export const DROPPED = 'refs/legit/stashes';
@@ -35,12 +34,73 @@ async function list(git: Git): Promise<{ sha: string; message: string; time: num
   return stamp && top !== undefined ? git.memo(`stash-list ${stamp} ${top}`, read, true) : read();
 }
 
+type Paths = { tracked: string[]; untracked: string[] };
+
+/** Stashes whose paths are wanted, by git: those asked for together (listing hundreds) are read by one git. */
+const wanted = new WeakMap<Git, Map<string, PromiseWithResolvers<Paths>>>();
+
 /** Paths a stash touches (byte strings): tracked changes from its base, and its untracked files. */
-function stashPaths(git: Git, sha: string): Promise<{ tracked: string[]; untracked: string[] }> {
-  return git.memo(`stash-paths ${sha}`, () => readStashPaths(git, sha));
+function stashPaths(git: Git, sha: string): Promise<Paths> {
+  return git.memo(`stash-paths ${sha}`, () => {
+    let batch = wanted.get(git);
+    if (!batch) {
+      const b = (batch = new Map());
+      wanted.set(git, b);
+      setImmediate(() => {
+        wanted.delete(git);
+        readStashPaths(git, b);
+      });
+    }
+    let w = batch.get(sha);
+    if (!w) batch.set(sha, (w = Promise.withResolvers<Paths>()));
+    return w.promise;
+  });
 }
 
-async function readStashPaths(git: Git, sha: string): Promise<{ tracked: string[]; untracked: string[] }> {
+/**
+ * Read the paths of the stashes in `batch` with one `diff-tree --stdin`: for each, its working
+ * tree's and its index's changes from its base, and its untracked files (a commit without parents,
+ * so `--root` lists them all). Each diff starts with the commit it's of (`--always`, even when
+ * empty), which says where the one before it ends.
+ */
+async function readStashPaths(git: Git, batch: Map<string, PromiseWithResolvers<Paths>>) {
+  const lines: { line: string; head: string; sha: string; kind: 'tracked' | 'untracked' }[] = [];
+  try {
+    const commits = await git.loadCommits([...batch.keys()]);
+    for (const [k, sha] of [...batch.keys()].entries()) {
+      const [base, index, untracked] = commits[k].parents;
+      if (!index) {
+        batch.get(sha)!.reject(new GitError(`${sha.slice(0, 7)} is not a stash.`));
+        batch.delete(sha);
+        continue;
+      }
+      lines.push({ line: `${sha} ${base}`, head: sha, sha, kind: 'tracked' }, { line: `${index} ${base}`, head: index, sha, kind: 'tracked' });
+      if (untracked) lines.push({ line: untracked, head: untracked, sha, kind: 'untracked' });
+    }
+    if (!lines.length) return;
+    const out = (
+      await git.run(['diff-tree', '--stdin', '--root', '--always', '-r', '-z', '--name-only', '--no-renames'], {
+        input: lines.map((l) => l.line).join('\n') + '\n',
+      })
+    ).out.toString('latin1').split('\0');
+    const got = new Map([...batch.keys()].map((sha) => [sha, { tracked: new Set<string>(), untracked: [] as string[] }]));
+    let at = 0;
+    for (const [k, l] of lines.entries()) {
+      if (out[at] !== l.head) throw new Error(`diff-tree listed ${out[at]} for ${l.head}`);
+      const next = lines[k + 1]?.head;
+      for (at++; at < out.length && out[at] !== next && out[at] !== ''; at++) {
+        if (l.kind === 'tracked') got.get(l.sha)!.tracked.add(out[at]);
+        else got.get(l.sha)!.untracked.push(out[at]);
+      }
+    }
+    for (const [sha, p] of got) batch.get(sha)!.resolve({ tracked: [...p.tracked], untracked: p.untracked });
+  } catch {
+    // Each one alone, failing on its own.
+    for (const [sha, w] of batch) readOneStash(git, sha).then(w.resolve, w.reject);
+  }
+}
+
+async function readOneStash(git: Git, sha: string): Promise<Paths> {
   const c = await git.commit(sha);
   if (c.parents.length < 2) throw new GitError(`${sha.slice(0, 7)} is not a stash.`);
   const names = async (args: string[]) =>
@@ -244,11 +304,10 @@ export async function restoreStash(git: Git, sha: string, pop: boolean, anyway: 
   if (pop) await writeStashNote(git, { ...note, pop, kept: await dropEntry(git, sha, 'pop') });
 }
 
-/** Save `sha` under refs/legit/stashes/<time>-<label>, kept for two weeks (see retention.ts). Returns the ref. */
+/** Save `sha` under refs/legit/stashes/<time>-<label>, kept for two weeks (see retention.ts; pruned after the operation). Returns the ref. */
 async function keep(git: Git, sha: string, label: string) {
   const ref = `${DROPPED}/${uniqueTime()}-${label}`;
   await git.run(['update-ref', '-m', `legit: keep stash before ${label}`, ref, sha, '']);
-  await pruneRefs(git);
   return ref;
 }
 
@@ -285,6 +344,8 @@ function guarded(repo: Repo, fn: () => Promise<void>, opts?: { follow?: boolean 
     const why = repo.blocked();
     if (why) throw new GitError(why);
     await fn();
+    // What left the stash list is kept under refs/legit/stashes: old ones go once things are quiet.
+    repo.pruneLater();
     return done(repo);
   }, opts);
 }
