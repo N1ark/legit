@@ -10,7 +10,6 @@ import { DIFF_ARGS, parseDiff, sortFiles } from './diff.ts';
 import { type Git, GitError, toUtf8 } from './git.ts';
 import type { Repo } from './repo.ts';
 import { mergeIntoWork } from './carry.ts';
-import { pruneRefs } from './retention.ts';
 import { type StashNote, changedPaths, removeStashNote, unmergedPaths, writeStashNote } from './sync.ts';
 
 export const DROPPED = 'refs/legit/stashes';
@@ -305,11 +304,10 @@ export async function restoreStash(git: Git, sha: string, pop: boolean, anyway: 
   if (pop) await writeStashNote(git, { ...note, pop, kept: await dropEntry(git, sha, 'pop') });
 }
 
-/** Save `sha` under refs/legit/stashes/<time>-<label>, kept for two weeks (see retention.ts). Returns the ref. */
+/** Save `sha` under refs/legit/stashes/<time>-<label>, kept for two weeks (see retention.ts; pruned after the operation). Returns the ref. */
 async function keep(git: Git, sha: string, label: string) {
   const ref = `${DROPPED}/${uniqueTime()}-${label}`;
   await git.run(['update-ref', '-m', `legit: keep stash before ${label}`, ref, sha, '']);
-  await pruneRefs(git);
   return ref;
 }
 
@@ -346,6 +344,8 @@ function guarded(repo: Repo, fn: () => Promise<void>, opts?: { follow?: boolean 
     const why = repo.blocked();
     if (why) throw new GitError(why);
     await fn();
+    // What left the stash list is kept under refs/legit/stashes: old ones go once things are quiet.
+    repo.pruneLater();
     return done(repo);
   }, opts);
 }
