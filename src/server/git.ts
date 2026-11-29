@@ -458,7 +458,7 @@ export class Git {
    * Write an object straight into the object store, skipping a git process.
    * The SHA is returned immediately; call `flush()` before git needs to see the object.
    */
-  writeObject(type: 'blob' | 'commit', data: Buffer): string {
+  writeObject(type: 'blob' | 'tree' | 'commit', data: Buffer): string {
     const full = Buffer.concat([Buffer.from(`${type} ${data.length}\0`), data]);
     const sha = createHash(this.hashAlgo).update(full).digest('hex');
     const dir = join(this.objectsDir, sha.slice(0, 2));

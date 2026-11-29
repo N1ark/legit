@@ -21,6 +21,7 @@ import { knownPr } from './gh/pulls.ts';
 import { BAD_IDENT, buildMessage, parseMessage } from './message.ts';
 import { runWithProgress } from './progress.ts';
 import { pruneRefs } from './retention.ts';
+import { treeWithRecords } from './trees.ts';
 import { STASH_NOTE, fetchFrom, networkEnv, syncState } from './sync.ts';
 import { stashDiff, stashFor } from './stash.ts';
 import { stagingOf, workCounts, workDiff } from './work.ts';
@@ -1027,8 +1028,17 @@ export class Repo {
     return this.treeWith(await this.git.treeOf(c.parents[0] ?? null), records);
   }
 
-  /** `base` with index records ("mode sha\tpath"; mode 0 deletes) applied, through a throwaway index. */
+  /**
+   * `base` with index records ("mode sha\tpath"; mode 0 deletes) applied, as a throwaway index would
+   * make it: in memory where that's sure to come out the same (see trees.ts), else through one.
+   */
   private async treeWith(base: string, records: string[]): Promise<string> {
+    const tree = await treeWithRecords(this.git, base, records);
+    if (tree) {
+      // Replayed through merge-tree next, which reads it.
+      await this.git.flush();
+      return tree;
+    }
     const index = join(tmpdir(), `legit-index-${randomBytes(6).toString('hex')}`);
     const env = { GIT_INDEX_FILE: index };
     try {
