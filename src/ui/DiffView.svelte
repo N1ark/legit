@@ -2518,14 +2518,16 @@
       </div>
     </div>
   {/each}
-  {#each shown as v (v)}
-    {#each blocks?.byRow.get(v) ?? [] as b, k (b.key)}
-      {@const y = rowY(i, v) + rowSpan(i, v) * ROW + (blocks.byRow.get(v) ?? []).slice(0, k).reduce((n, x) => n + blockHeight(x), 0)}
-      <div class="gh-slot over" style:top="{y}px" style:height="{blockHeight(b)}px">
-        <div {@attach measureBlock(b)}>{@render blockBody(b)}</div>
-      </div>
+  {#if blocks}
+    {#each shown as v (v)}
+      {#each blocks.byRow.get(v) ?? [] as b, k (b.key)}
+        {@const y = rowY(i, v) + rowSpan(i, v) * ROW + (blocks.byRow.get(v) ?? []).slice(0, k).reduce((n, x) => n + blockHeight(x), 0)}
+        <div class="gh-slot over" style:top="{y}px" style:height="{blockHeight(b)}px">
+          <div {@attach measureBlock(b)}>{@render blockBody(b)}</div>
+        </div>
+      {/each}
     {/each}
-  {/each}
+  {/if}
 {/snippet}
 
 {#snippet ghBlock(b: Block, run: number)}
