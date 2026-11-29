@@ -965,7 +965,7 @@ class App {
     this.userFetching = !background;
     this.fetchTried = Date.now();
     try {
-      await request<SyncResult>('/api/fetch', {});
+      await request<{ message: string }>('/api/fetch', {});
       this.fetchError = null;
       return true;
     } catch (e) {
@@ -1021,7 +1021,7 @@ class App {
    */
   private async fetchBase(which: 'base' | 'upstreamBase'): Promise<string | null> {
     try {
-      await request<SyncResult>('/api/fetch', { base: which });
+      await request<{ message: string }>('/api/fetch', { base: which });
       return null;
     } catch (e) {
       return (this.fetchError = e instanceof Error ? e.message : String(e));

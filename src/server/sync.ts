@@ -308,7 +308,7 @@ export function fetchFrom(git: Git, remote: string): Promise<void> {
  * remote that default branch is on (see base.ts), for "Rebase on main": another remote that's slow, or out of
  * reach until the timeout, doesn't hold it up.
  */
-export async function fetchRemote(repo: Repo, req: { base?: unknown } = {}): Promise<SyncResult> {
+export async function fetchRemote(repo: Repo, req: { base?: unknown } = {}): Promise<{ message: string }> {
   let remotes = (await repo.git.remotes()).names;
   if (!remotes.length) throw new GitError('This repository has no remote to fetch from.');
   if (req.base === 'base' || req.base === 'upstreamBase') {
@@ -319,7 +319,8 @@ export async function fetchRemote(repo: Repo, req: { base?: unknown } = {}): Pro
   const fetched = remotes.filter((_, i) => results[i].status === 'fulfilled');
   const failed = results.flatMap((r) => (r.status === 'rejected' ? [r.reason instanceof Error ? r.reason.message : String(r.reason)] : []));
   if (failed.length) throw new GitError((fetched.length ? `Fetched ${list(fetched)}, but:\n` : '') + failed.join('\n'));
-  return done(repo, `Fetched ${list(fetched)}.`);
+  // Without the state, which the page loads again anyway once the fetch is done (an operation may have changed it meanwhile).
+  return { message: `Fetched ${list(fetched)}.` };
 }
 
 const list = (names: string[]) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
