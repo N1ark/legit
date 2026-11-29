@@ -145,7 +145,7 @@
     const blocked = !!app.repo?.blocked;
     menu.show(e, [
       // The newest commit can be undone (its changes stay staged).
-      sha === app.repo?.head && c.editable && !c.merge && !blocked && {
+      sha === app.head && c.editable && !c.merge && !blocked && {
         label: 'Undo commit (keep changes)',
         icon: ArrowUUpLeftRegular,
         disabled: app.busy,
@@ -199,7 +199,8 @@
   }
 
   $effect(() => {
-    void app.commits.length;
+    // And once the state is in: the commits listed before it can't load older history.
+    void [app.commits.length, app.repo];
     if (!app.loadingOlder) tick().then(() => loadIfNearEnd());
   });
 

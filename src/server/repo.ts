@@ -224,7 +224,7 @@ export class Repo {
     const refs = Promise.all([this.refView(branch), this.git.remotes()]);
     const pushing = head && branch ? refs.then(([view, remotes]) => this.pushInfo(branch, view, remotes.names)) : Promise.resolve(null);
     const basing = refs.then(([view, remotes]) => baseBranch(this.git, branch, head, { remote: remoteOf(view, remotes.names), refs: view.remotes }));
-    const [[, remotes], { counts: work }, sync, stashed, push, canUndo, canRedo, base, upstreamMain, unpushed, commits, github] = await Promise.all([
+    const [[, remotes], { counts: work }, sync, stashed, push, canUndo, canRedo, base, upstreamMain, commits, github] = await Promise.all([
       refs,
       counting,
       syncState(this, counting.then((c) => c.unmerged)),
@@ -234,8 +234,7 @@ export class Repo {
       this.applies(stacks.redo.at(-1), 'before', head),
       basing,
       branch ? Promise.all([refs, basing]).then(([[view, remotes], b]) => upstreamBase(this.git, head, b, remoteOf(view, remotes.names), view.remotes)) : null,
-      head ? refs.then(([view]) => this.unpushed(head, LIMIT, view)) : [],
-      head ? this.git.firstParent(head, LIMIT).then((list) => this.git.loadCommits(list)) : [],
+      head ? refs.then(([view]) => this.listing(head, view)) : [],
       Promise.all([refs, pushing]).then(([[, r], p]) => issueRepo(r.urls, p?.remote)),
     ]);
     const state: RepoState = {
@@ -243,7 +242,7 @@ export class Repo {
       name: basename(this.git.root),
       branch,
       head,
-      commits: [],
+      commits: [...commits],
       blocked: head ? this.blocked() : 'This branch has no commits yet.',
       canUndo,
       canRedo,
@@ -256,17 +255,41 @@ export class Repo {
       base,
       upstreamBase: upstreamMain,
     };
-    if (!head) return state;
-
-    const local = new Set(unpushed);
-    let editable = true;
-    let past = 0;
-    for (const c of commits) {
-      if (c.parents.length > 1) editable = false;
-      if (!editable && past++ > PAST_MERGE) break;
-      state.commits.push(info(c, local, editable));
-    }
     return state;
+  }
+
+  /**
+   * HEAD's commits as the list shows them, ahead of the rest of the state, which waits for git status
+   * (seconds, in a big tree): the page shows them as soon as they're in.
+   */
+  async commitList(): Promise<Pick<RepoState, 'head' | 'commits' | 'blocked'>> {
+    const { head } = await this.git.headState();
+    if (!head) return { head, commits: [], blocked: 'This branch has no commits yet.' };
+    return { head, commits: [...(await this.listing(head, await this.remoteRefs()))], blocked: this.blocked() };
+  }
+
+  /**
+   * The commits `state()` lists, newest first: the first-parent history down to a little past its first
+   * merge. Kept while HEAD and the remotes don't move, so the state and `commitList` asked together share it.
+   */
+  private listing(head: string, view: Pick<RefView, 'remotes' | 'fingerprint'>): Promise<CommitInfo[]> {
+    return this.git.memo(
+      `listing ${head} ${view.fingerprint}`,
+      async () => {
+        const [unpushed, commits] = await Promise.all([this.unpushed(head, LIMIT, view), this.git.firstParent(head, LIMIT).then((list) => this.git.loadCommits(list))]);
+        const local = new Set(unpushed);
+        const out: CommitInfo[] = [];
+        let editable = true;
+        let past = 0;
+        for (const c of commits) {
+          if (c.parents.length > 1) editable = false;
+          if (!editable && past++ > PAST_MERGE) break;
+          out.push(info(c, local, editable));
+        }
+        return out;
+      },
+      true,
+    );
   }
 
   /** The branch's upstream, and every remote-tracking ref (read again only once they may have changed: see `remotesStamp`). */
@@ -347,7 +370,7 @@ export class Repo {
    * Of the first `n` commits of `sha`'s first-parent history, those on no remote-tracking branch
    * (`rev-list --first-parent --max-count=<n> <sha> --not --remotes`), cached while the remotes don't move.
    */
-  private unpushed(sha: string, n: number, view: RefView): Promise<string[]> {
+  private unpushed(sha: string, n: number, view: Pick<RefView, 'remotes' | 'fingerprint'>): Promise<string[]> {
     if (!view.remotes.size) return this.git.firstParent(sha, n);
     return this.git.memo(
       `unpushed ${sha} ${n} ${view.fingerprint}`,

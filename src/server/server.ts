@@ -468,6 +468,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       return;
     }
     if (path === '/api/state') return send(res, 200, await repo.state());
+    if (path === '/api/commits') return send(res, 200, await repo.commitList());
     if (path === '/api/backups') return send(res, 200, await repo.backups());
     if (path === '/api/discarded') return send(res, 200, await discarded(repo.git));
     if (path === '/api/branches') return send(res, 200, await repo.branches());

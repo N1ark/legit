@@ -71,10 +71,14 @@ class App {
   loadingOlder = $state(false);
   /** Merges whose commits are listed under them, by SHA (null while loading). */
   expanded = $state.raw<Record<string, MergedCommits | null>>({});
+  /** HEAD and its commits, listed until the first state is in (see `showList`). */
+  private preview = $state.raw<Pick<RepoState, 'head' | 'commits'> | null>(null);
+  /** HEAD's SHA, known with the commits listed before the state is in. */
+  head = $derived(this.repo ? this.repo.head : (this.preview?.head ?? null));
 
   /** Everything the list shows, newest first: the state's commits, older ones, and expanded merges' commits. */
   commits = $derived.by(() => {
-    const base = this.repo?.commits ?? NONE;
+    const base = this.repo?.commits ?? this.preview?.commits ?? NONE;
     const older = this.older && this.older.from === base.at(-1)?.sha ? this.older.commits : NONE;
     // The same list when a refresh changed nothing in it, so what derives from it stays as it is.
     const last = this.listed;
@@ -148,6 +152,7 @@ class App {
       this.anchor = kept.anchor;
       this.keptFor = kept.root ?? null;
     }
+    this.showList();
     await this.refresh();
     if (!kept || !this.repo || this.keptFor === undefined) return;
     // Commits listed under a merge only exist once it's expanded again.
@@ -159,6 +164,20 @@ class App {
       const s = await request<Stashes>('/api/stashes').catch(() => null);
       if (s && [...s.entries, ...s.dropped].some((x) => x.sha === kept.stash?.sha)) this.stash = kept.stash;
     }
+  }
+
+  /**
+   * List HEAD's commits, and show the one selected, before the state is in: it waits for git status,
+   * which takes seconds in a big tree, while the commits take a few milliseconds.
+   */
+  private async showList() {
+    const r = await request<Pick<RepoState, 'head' | 'commits' | 'blocked'>>('/api/commits').catch(() => null);
+    // Mid-rebase (say), the state may well show the conflict rather than a commit: it's waited for.
+    if (this.repo || !r?.commits.length || r.blocked) return;
+    this.preview = r;
+    if (!this.selected.length) [this.selected, this.anchor] = [[r.commits[0].sha], r.commits[0].sha];
+    if (this.selected.length === 1 && this.bySha.has(this.selected[0])) this.prefetch(this.selected[0]);
+    this.loadAvatars(this.people.map((p) => p.email));
   }
 
   /** What views asked to keep (see `keep`) and what they left (see `restore`). */
@@ -262,10 +281,11 @@ class App {
     }
     // A merge (or rebase...) that just stopped: show its conflicts.
     const conflictStarted = !!repo.conflict && !this.repo?.conflict;
-    repo.commits = keepCommits(this.repo?.commits, repo.commits);
+    repo.commits = keepCommits(this.repo?.commits ?? this.preview?.commits, repo.commits);
     const older = carryOlder(this.repo?.commits ?? NONE, this.older, repo.commits);
     if (older) this.older = older;
     this.repo = repo;
+    this.preview = null;
     this.loadAvatars(this.people.map((p) => p.email));
     const shas = new Set(this.commits.map((c) => c.sha));
     if (this.hasWork) shas.add(WORK);
