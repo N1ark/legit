@@ -111,11 +111,44 @@ export function addWorktree(repo: Repo, req: WorktreeRequest): Promise<OpResult 
     // Its submodules, checked out as the branch has them; without, they'd all show as changed.
     let note: string | undefined;
     if (existsSync(join(path, '.gitmodules'))) {
+      await submodulesFromHere(repo, path);
       const sub = await run(path, ['submodule', 'update', '--init', '--recursive'], { allowFail: true, timeout: 10 * 60_000, env: await networkEnv(repo.git) });
       if (sub.code !== 0) note = `The worktree's submodules couldn't all be checked out (\`git submodule update --init --recursive\` in it tries again): ${sub.err.trim().split('\n').at(-1)}`;
     }
     return { ...(await done(repo)), path, ...(note ? { note } : {}) };
   });
+}
+
+/**
+ * A new worktree's submodules, cloned from those the repository already has (in its `modules` folder) rather than
+ * downloaded again: a local clone (its files hardlinked, so it takes no time or space and depends on nothing), whose
+ * `origin` is then the submodule's own URL again. What that leaves out (a commit only its remote has, submodules of
+ * submodules, one the repository never checked out) is for the `submodule update` that follows, as before.
+ */
+async function submodulesFromHere(repo: Repo, path: string) {
+  const listed = await run(path, ['config', '-z', '-f', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'], { allowFail: true });
+  const subs = listed.out
+    .toString('utf8')
+    .split('\0')
+    .filter(Boolean)
+    .map((entry) => {
+      const [key, sub = ''] = entry.split('\n');
+      return { name: key.slice('submodule.'.length, -'.path'.length), sub };
+    })
+    .filter(({ name, sub }) => name && sub && !name.split('/').includes('..') && existsSync(join(repo.git.commonDir, 'modules', name, 'HEAD')));
+  for (const { name, sub } of subs) {
+    const here = join(repo.git.commonDir, 'modules', name);
+    const url = (await run(path, ['config', `submodule.${name}.url`], { allowFail: true })).out.toString('utf8').trim()
+      || (await run(path, ['config', '-f', '.gitmodules', `submodule.${name}.url`], { allowFail: true })).out.toString('utf8').trim();
+    if (!url) continue;
+    // Taken as its URL for this once (git refuses local clones for submodules unless told they're fine: this one is
+    // the repository's own).
+    await run(path, ['-c', 'protocol.file.allow=always', '-c', `submodule.${name}.url=${here}`, 'submodule', 'update', '--init', '--no-recommend-shallow', '--', sub], {
+      allowFail: true,
+      timeout: 10 * 60_000,
+    });
+    if (existsSync(join(path, sub, '.git'))) await run(join(path, sub), ['remote', 'set-url', 'origin', url], { allowFail: true });
+  }
 }
 
 /** What removing a worktree would lose for good: its submodules' uncommitted changes and commits on no remote. */

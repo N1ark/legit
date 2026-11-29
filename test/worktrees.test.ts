@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { beforeEach, test } from 'node:test';
 import { deletedBranches } from '../src/server/branches.ts';
 import { Repo } from '../src/server/repo.ts';
@@ -202,6 +202,53 @@ test('remove a worktree with submodules: asked first when they have something on
   t.gitIn(other.path, '-c', 'protocol.file.allow=always', 'submodule', 'update', '-q', '--init');
   await removeWorktree(repo, { path: other.path });
   assert.equal(existsSync(other.path), false);
+});
+
+test("a new worktree's submodules are cloned from the repository's own, not downloaded; what they lack still is", async () => {
+  const lib = t.tmp('legit-lib-');
+  t.gitIn(lib, 'init', '-q', '-b', 'main');
+  writeFileSync(join(lib, 'l'), '1\n');
+  t.gitIn(lib, 'add', 'l');
+  t.gitIn(lib, 'commit', '-qm', 'lib');
+  commit('base', { f: '1\n' });
+  git('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib, 'lib');
+  git('commit', '-qm', 'add lib');
+  const repo = await Repo.open(t.dir);
+  const url = git('config', 'submodule.lib.url');
+
+  // The submodule's remote out of reach: the worktree gets it all the same, from the repository's copy.
+  const away = `${lib}-away`;
+  renameSync(lib, away);
+  const { path, note } = await addWorktree(repo, { branch: 'x' });
+  renameSync(away, lib);
+  assert.equal(note, undefined);
+  assert.equal(readFileSync(join(path, 'lib', 'l'), 'utf8'), '1\n');
+  assert.equal(t.gitIn(join(path, 'lib'), 'rev-parse', 'HEAD'), t.gitIn(lib, 'rev-parse', 'HEAD'));
+  // Its remote is the submodule's own, and nothing of the repository's configuration changed.
+  assert.equal(t.gitIn(join(path, 'lib'), 'remote', 'get-url', 'origin'), url);
+  assert.equal(git('config', 'submodule.lib.url'), url);
+  assert.equal(t.gitIn(path, 'status', '--porcelain'), '');
+  // Its objects are its own (hardlinked), not borrowed from the repository's copy.
+  const objects = t.gitIn(join(path, 'lib'), 'rev-parse', '--git-path', 'objects/info/alternates');
+  assert.equal(existsSync(resolve(join(path, 'lib'), objects)), false);
+
+  // A commit the repository's copy doesn't have is fetched from the submodule's remote.
+  writeFileSync(join(lib, 'l'), '2\n');
+  t.gitIn(lib, 'commit', '-qam', 'lib 2');
+  const newer = t.gitIn(lib, 'rev-parse', 'HEAD');
+  git('switch', '-q', '-c', 'z');
+  git('update-index', '--cacheinfo', `160000,${newer},lib`);
+  git('commit', '-qm', 'bump lib');
+  git('switch', '-q', 'main');
+  // (Here the remote is a folder, which git only fetches a submodule from when told to.)
+  Object.assign(process.env, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'protocol.file.allow', GIT_CONFIG_VALUE_0: 'always' });
+  const z = await addWorktree(repo, { branch: 'z-wt', from: 'z' }).finally(() => {
+    for (const k of ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0']) delete process.env[k];
+  });
+  assert.equal(z.note, undefined);
+  assert.equal(t.gitIn(join(z.path, 'lib'), 'rev-parse', 'HEAD'), newer);
+  assert.equal(readFileSync(join(z.path, 'lib', 'l'), 'utf8'), '2\n');
+  assert.equal(t.gitIn(join(z.path, 'lib'), 'remote', 'get-url', 'origin'), url);
 });
 
 test("a bare repository's worktrees are all linked ones: any can be removed, the window going to another", async () => {
