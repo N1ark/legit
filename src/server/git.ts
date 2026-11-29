@@ -197,7 +197,8 @@ export class Git {
   readonly emptyTree: string;
   private commits = new Map<string, RawCommit>();
   private written = new Set<string>();
-  private pending: Promise<void>[] = [];
+  /** Object writes under way, and ones that failed until a `flush()` says so. */
+  private writing = new Set<Promise<void>>();
   /** Objects held for one pack at the next `flush()` (see `packNext`). */
   private packing: { sha: string; type: PackType; data: Buffer }[] | null = null;
   /** Refs live in a reftable rather than files: always ask git. */
@@ -470,7 +471,7 @@ export class Git {
     if (!this.written.has(sha) && !existsSync(this.loosePath(sha))) {
       this.written.add(sha);
       if (this.packing) this.packing.push({ sha, type, data });
-      else this.pending.push(this.writeLoose(sha, type, data));
+      else this.track(this.writeLoose(sha, type, data));
     }
     return sha;
   }
@@ -516,16 +517,25 @@ export class Git {
     await this.run(['index-pack', '--stdin'], { input: Buffer.concat([pack, createHash(this.hashAlgo).update(pack).digest()]) });
   }
 
-  /** Wait for pending object writes. */
+  private track(p: Promise<void>) {
+    this.writing.add(p);
+    p.then(() => this.writing.delete(p), () => {});
+  }
+
+  /**
+   * Wait for object writes: every one asked for so far, including those another `flush()` (of a
+   * request running meanwhile) started, so one held for a pack isn't taken to be written already.
+   */
   async flush() {
     const packing = this.packing;
     this.packing = null;
-    if (packing && packing.length >= PACK_MIN) this.pending.push(this.writePack(packing));
-    else for (const { sha, type, data } of packing ?? []) this.pending.push(this.writeLoose(sha, type, data));
-    const pending = this.pending.splice(0);
+    if (packing && packing.length >= PACK_MIN) this.track(this.writePack(packing));
+    else for (const { sha, type, data } of packing ?? []) this.track(this.writeLoose(sha, type, data));
+    const writing = [...this.writing];
     try {
-      await Promise.all(pending);
+      await Promise.all(writing);
     } catch (e) {
+      for (const p of writing) this.writing.delete(p);
       this.written.clear();
       throw e;
     }
