@@ -804,16 +804,23 @@ class App {
     );
     if (!need.length) return;
     for (const e of need) this.avatarsPending.add(e);
-    request<Record<string, string | null>>('/api/avatars', { emails: need })
-      .then((r) =>
-        Promise.all(
+    this.askAvatars(need);
+  }
+
+  /** Ask for `emails`' avatars; those GitHub is still being asked about aren't in the answer, and are asked for again. */
+  private askAvatars(emails: string[]) {
+    request<Record<string, string | null>>('/api/avatars', { emails })
+      .then((r) => {
+        const later = emails.filter((e) => !(e in r));
+        if (later.length) this.askAvatars(later);
+        return Promise.all(
           Object.entries(r).map(async ([email, url]) => {
             this.gotAvatar(email, (url && (await preloadAvatar(url))) || null);
+            this.avatarsPending.delete(email);
           }),
-        ),
-      )
-      .catch(() => {})
-      .finally(() => need.forEach((e) => this.avatarsPending.delete(e)));
+        );
+      })
+      .catch(() => emails.forEach((e) => this.avatarsPending.delete(e)));
   }
 
   /** Bumped whenever files or the index change, so the changes view reloads. */
