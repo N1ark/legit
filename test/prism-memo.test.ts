@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { performance } from 'node:perf_hooks';
 import { test } from 'node:test';
 
 (globalThis as any).Prism = { manual: true, disableWorkerMessageHandler: true };
@@ -32,19 +31,33 @@ function plain(g: any, seen = new Set<any>()) {
 
 const shape = (s: any): any => (typeof s === 'string' ? s : Array.isArray(s) ? s.map(shape) : [s.type, s.alias, shape(s.content)]);
 
+/** What `f` gives, and how many characters regexes searched through meanwhile. */
+function searching(f: () => string) {
+  const exec = RegExp.prototype.exec;
+  let n = 0;
+  RegExp.prototype.exec = function (this: RegExp, s: string) {
+    const from = this.global || this.sticky ? this.lastIndex : 0;
+    const m = exec.call(this, s);
+    n += (m ? m.index : s.length) - from;
+    return m;
+  };
+  try {
+    const out = f();
+    return { out, n };
+  } finally {
+    RegExp.prototype.exec = exec;
+  }
+}
+
 function both(lang: string, text: string) {
   const g = Prism.languages[lang];
   plain(g);
-  let t = performance.now();
-  const before = JSON.stringify(shape(Prism.tokenize(text, g)));
-  const slow = performance.now() - t;
+  const before = searching(() => JSON.stringify(shape(Prism.tokenize(text, g))));
   memoize(g);
-  t = performance.now();
-  const after = JSON.stringify(shape(Prism.tokenize(text, g)));
-  const fast = performance.now() - t;
+  const after = searching(() => JSON.stringify(shape(Prism.tokenize(text, g))));
   // And again, on another copy of the same text: what's remembered is still right.
   const again = JSON.stringify(shape(Prism.tokenize(text.split('').join(''), g)));
-  return { before, after, again, slow, fast };
+  return { before: before.out, after: after.out, again, slow: before.n, fast: after.n };
 }
 
 test('greedy patterns that remember their matches tokenize the same, without searching the rest of the file again and again', async () => {
@@ -56,7 +69,18 @@ test('greedy patterns that remember their matches tokenize the same, without sea
   const r = both('rust', body);
   assert.equal(r.after, r.before);
   assert.equal(r.again, r.before);
-  assert.ok(r.fast * 3 < r.slow, `memoized ${r.fast.toFixed(0)} ms, plain ${r.slow.toFixed(0)} ms`);
+  assert.ok(r.fast * 3 < r.slow, `searched ${r.fast} characters, ${r.slow} without remembering`);
+});
+
+test('patterns used inside tokens too remember their matches in the file meanwhile', async () => {
+  await load('markdown');
+  // Each link takes in the code in its text, and the bold, italic and strike searched again from
+  // there are also used inside the link's text, between searches of the file.
+  const body = Array.from({ length: 3000 }, (_, k) => `- [\`item_${k}\`](https://example.com/${k}) and _x_\n`).join('');
+  const r = both('markdown', `${body}**bold** ~~gone~~\n`);
+  assert.equal(r.after, r.before);
+  assert.equal(r.again, r.before);
+  assert.ok(r.fast * 3 < r.slow, `searched ${r.fast} characters, ${r.slow} without remembering`);
 });
 
 test('every grammar tokenizes the same with remembered matches', async () => {
