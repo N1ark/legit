@@ -6,7 +6,7 @@ import { lstat, readFile, readlink, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { CommitDiff, FileDiff, Hunk } from '../shared/types.ts';
-import { GITLINK, RENAME_ARGS, parseDiff, sortFiles } from './diff.ts';
+import { GITLINK, RENAME_ARGS, parseDiff, sizeOnDisk, sortFiles } from './diff.ts';
 import { type Git, fromUtf8, toUtf8 } from './git.ts';
 import { type Position, type Staging, analyse, emit, positions } from './staging.ts';
 import { nestedUrl, submoduleHead, submodulePaths } from './submodules.ts';
@@ -565,7 +565,12 @@ async function untrackedFile(root: string, path: string, preview: boolean, last?
       token.update('link:' + (await readlink(file)));
     } else {
       stat = `${preview} ${st.ino} ${st.mode} ${st.size} ${st.mtimeNs} ${st.ctimeNs}`;
-      if (last?.stat === stat) return { stat, f: { ...last.f } };
+      if (last?.stat === stat) {
+        const again = { ...last.f };
+        sizeOnDisk.set(again, Number(st.size));
+        return { stat, f: again };
+      }
+      sizeOnDisk.set(f, Number(st.size));
       if (Number(st.mtimeMs > st.ctimeMs ? st.mtimeMs : st.ctimeMs) > at - SETTLED_MS) stat = '';
       if (st.mode & 0o111n) f.newMode = '100755';
       token.update(`${f.newMode} ${st.size} ${st.mtimeNs}`);

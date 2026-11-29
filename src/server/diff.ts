@@ -317,6 +317,12 @@ export async function fileBytes(git: Git, f: FileDiff, side: 'old' | 'new'): Pro
   return (await git.readObjects([sha])).get(sha)?.data ?? null;
 }
 
+/**
+ * A working-tree file's size in bytes as it was listed (work.ts looks at each untracked file), so
+ * `fileSizes` doesn't look again: 0.5s of lstat for 100k untracked files.
+ */
+export const sizeOnDisk = new WeakMap<FileDiff, number>();
+
 /** Sizes in bytes of binary files and images, on each side that has one, by file index. */
 export async function fileSizes(git: Git, d: CommitDiff): Promise<Map<number, { oldSize?: number; newSize?: number }>> {
   const out = new Map<number, { oldSize?: number; newSize?: number }>();
@@ -344,7 +350,8 @@ export async function fileSizes(git: Git, d: CommitDiff): Promise<Map<number, { 
       const s: { oldSize?: number; newSize?: number } = {};
       if (hasOld(f) && !absent(f.oldSha)) s.oldSize = sizes.get(f.oldSha);
       if (hasNew(f)) {
-        s.newSize = absent(f.newSha) ? await lstat(onDisk(git, f.path)).then((st) => st.size, () => undefined) : sizes.get(f.newSha);
+        if (!absent(f.newSha)) s.newSize = sizes.get(f.newSha);
+        else s.newSize = sizeOnDisk.get(f) ?? (await lstat(onDisk(git, f.path)).then((st) => st.size, () => undefined));
       }
       out.set(k, s);
     }),
