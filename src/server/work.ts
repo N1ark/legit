@@ -92,10 +92,7 @@ export function shownWork(git: Git): Promise<{ diff: CommitDiff; index: string }
 }
 
 async function countWork(git: Git): Promise<Counts> {
-  const r = await git.run(['status', '--porcelain=v2', '-z', '--untracked-files=normal'], {
-    env: NO_LOCKS,
-    allowFail: true,
-  });
+  const r = await git.status(['status', '--porcelain=v2', '-z', '--untracked-files=normal'], { allowFail: true });
   const counts = { staged: 0, unstaged: 0, untracked: 0 };
   if (r.code !== 0) return { counts, unmerged: null };
   let unmerged = false;

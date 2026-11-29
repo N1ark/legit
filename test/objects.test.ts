@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Git, MAX_RUNNING, type RunOpts, run } from '../src/server/git.ts';
-import { setup } from './util.ts';
+import { env, setup } from './util.ts';
 
 const t = setup();
 
@@ -49,4 +49,21 @@ test('a git that times out ends then, its own processes too (a remote helper or 
   const r = await run(t.dir, ['fetch', 'stuck::x'], { allowFail: true, timeout: 500, env: { PATH: `${bin}:${process.env.PATH}` } });
   assert.equal(r.code, -1);
   assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+});
+
+test("reads run git directly, past macOS's /usr/bin/git stub; what may run a hook runs the PATH's git, as a terminal would", async () => {
+  t.commit('one', { f: '1\n' });
+  // Long enough for it to have found the git the stub runs.
+  await run(t.dir, ['rev-parse', 'HEAD']);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal((await run(t.dir, ['rev-parse', 'HEAD'])).out.toString().trim(), t.git('rev-parse', 'HEAD'));
+  // A hook sees the environment it would from a terminal (the stub adds SDKROOT and the like).
+  const seen = join(t.dir, '.git', 'seen');
+  writeFileSync(join(t.dir, '.git', 'hooks', 'pre-commit'), `#!/bin/sh\nenv | grep -E '^(SDKROOT|CPATH|LIBRARY_PATH)=' | sort > '${seen}'\n`, { mode: 0o755 });
+  t.write('f', '2\n');
+  t.git('commit', '-qam', 'from a terminal');
+  const terminal = readFileSync(seen, 'utf8');
+  t.write('f', '3\n');
+  await run(t.dir, ['commit', '-qam', 'from legit'], { env });
+  assert.equal(readFileSync(seen, 'utf8'), terminal);
 });
