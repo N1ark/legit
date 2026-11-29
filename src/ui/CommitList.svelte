@@ -195,7 +195,7 @@
 
   // Older history loads as the list nears its end, and again after each page if it still does.
   function loadIfNearEnd(retry = false) {
-    if (list && list.scrollHeight - list.scrollTop - list.clientHeight < 600) app.loadOlder(retry);
+    if (list && list.scrollHeight - list.scrollTop - list.clientHeight < 3000) app.loadOlder(retry);
   }
 
   $effect(() => {
