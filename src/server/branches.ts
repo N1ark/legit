@@ -128,13 +128,15 @@ export function renameBranch(repo: Repo, req: { from: string; to: string }): Pro
   });
 }
 
-/** The worktree that has `branch` checked out, if any. */
-async function checkedOutIn(repo: Repo, branch: string): Promise<string | null> {
+/** The worktree each local branch checked out in one is checked out in. */
+async function worktreesOf(repo: Repo): Promise<Map<string, string>> {
   const out = await repo.git.text(['worktree', 'list', '--porcelain'], { allowFail: true });
+  const where = new Map<string, string>();
   for (const block of out.split('\n\n')) {
-    if (block.split('\n').includes(`branch refs/heads/${branch}`)) return /^worktree (.*)$/m.exec(block)?.[1] ?? '?';
+    const branch = /^branch refs\/heads\/(.*)$/m.exec(block)?.[1];
+    if (branch !== undefined && !where.has(branch)) where.set(branch, /^worktree (.*)$/m.exec(block)?.[1] ?? '?');
   }
-  return null;
+  return where;
 }
 
 /**
@@ -146,7 +148,8 @@ export function deleteBranch(repo: Repo, req: { branch: string }): Promise<OpRes
     if (req.branch && (await repo.currentBranch()) === req.branch && (await localExists(repo, req.branch))) {
       await leave(repo, req.branch, new Set([req.branch]));
     }
-    await deleteOne(repo, req.branch, await repo.currentBranch());
+    const refused = (await deleteMany(repo, [req.branch], await repo.currentBranch())).get(req.branch);
+    if (refused) throw refused;
     repo.pruneLater();
   });
 }
@@ -192,30 +195,71 @@ class Refused extends GitError {
   }
 }
 
-async function deleteOne(repo: Repo, name: string, current: string | null) {
-  const ref = `refs/heads/${name}`;
-  const tip = name && (await sha(repo, ref));
-  if (!tip) throw new Refused(`No local branch named ${name}.`, 'no such branch');
-  if (current === name) throw new Refused(`You're on ${name}; switch to another branch to delete it.`, "you're on it");
-  const other = await checkedOutIn(repo, name);
-  if (other) throw new Refused(`${name} is checked out in ${other}, so it can't be deleted. Nothing was changed.`, `checked out in ${other}`);
+/** Branches that have a `[branch "<name>"]` section in the config. */
+async function configured(repo: Repo): Promise<Set<string>> {
+  const out = await repo.git.text(['config', '--name-only', '--get-regexp', '^branch\\.'], { allowFail: true });
+  return new Set(out.split('\n').filter(Boolean).map((key) => key.slice('branch.'.length, key.lastIndexOf('.'))));
+}
 
-  const saved = `${DELETED}/${name}/${uniqueTime()}`;
-  await repo.git.run(['update-ref', '-m', `legit: backup before deleting ${name}`, saved, tip, '']);
-  const r = await repo.git.run(['update-ref', '-m', 'legit: delete branch', '-d', ref, tip], { allowFail: true });
-  if (r.code !== 0) {
-    await repo.git.run(['update-ref', '-d', saved, tip], { allowFail: true });
-    throw new Refused(`${name} changed while deleting it; nothing was changed. ${r.err.trim()}`, 'it changed meanwhile');
+/**
+ * Delete local branches, each after saving its tip under refs/legit/deleted/<branch>/<time>, the
+ * delete a compare-and-swap. Returns why each one refused was, by name. Several are saved in one
+ * transaction and deleted in another (one by one if that fails, so only those that moved stay).
+ */
+async function deleteMany(repo: Repo, names: string[], current: string | null): Promise<Map<string, Refused>> {
+  const git = repo.git;
+  const refused = new Map<string, Refused>();
+  const [tips, where] = await Promise.all([Promise.all(names.map((n) => (n ? sha(repo, `refs/heads/${n}`) : null))), worktreesOf(repo)]);
+  const todo: { name: string; ref: string; tip: string; saved: string }[] = [];
+  names.forEach((name, k) => {
+    const tip = tips[k];
+    const other = where.get(name);
+    if (!tip) refused.set(name, new Refused(`No local branch named ${name}.`, 'no such branch'));
+    else if (current === name) refused.set(name, new Refused(`You're on ${name}; switch to another branch to delete it.`, "you're on it"));
+    else if (other) refused.set(name, new Refused(`${name} is checked out in ${other}, so it can't be deleted. Nothing was changed.`, `checked out in ${other}`));
+    else todo.push({ name, ref: `refs/heads/${name}`, tip, saved: `${DELETED}/${name}/${uniqueTime()}` });
+  });
+  if (!todo.length) return refused;
+
+  const one = async (d: (typeof todo)[number]) => {
+    const r = await git.run(['update-ref', '-m', 'legit: delete branch', '-d', d.ref, d.tip], { allowFail: true });
+    if (r.code === 0) return;
+    await git.run(['update-ref', '-d', d.saved, d.tip], { allowFail: true });
+    refused.set(d.name, new Refused(`${d.name} changed while deleting it; nothing was changed. ${r.err.trim()}`, 'it changed meanwhile'));
+  };
+  if (todo.length === 1) {
+    await git.run(['update-ref', '-m', `legit: backup before deleting ${todo[0].name}`, todo[0].saved, todo[0].tip, '']);
+    await one(todo[0]);
+  } else {
+    await git.run(['update-ref', '-m', 'legit: backup before deleting branches', '--stdin'], { input: todo.map((d) => `create ${d.saved} ${d.tip}\n`).join('') });
+    const r = await git.run(['update-ref', '-m', 'legit: delete branch', '--stdin'], { input: todo.map((d) => `delete ${d.ref} ${d.tip}\n`).join(''), allowFail: true });
+    if (r.code !== 0) for (const d of todo) await one(d);
   }
   // Like `git branch -D`: a later branch of the same name shouldn't inherit its upstream.
-  await repo.git.run(['config', '--remove-section', `branch.${name}`], { allowFail: true });
-  repo.history.delete(name);
+  const sections = await configured(repo);
+  for (const d of todo) {
+    if (refused.has(d.name)) continue;
+    if (sections.has(d.name)) await git.run(['config', '--remove-section', `branch.${d.name}`], { allowFail: true });
+    repo.history.delete(d.name);
+  }
+  return refused;
+}
+/** The names picked, each once; refused when there are none. */
+function picked(items: unknown, what: string): string[] {
+  const list = Array.isArray(items) ? [...new Set(items.filter((x): x is string => typeof x === 'string' && !!x))] : [];
+  if (!list.length) throw new GitError(`Pick the ${what} to delete.`);
+  return list;
+}
+
+/** What was deleted, and what was skipped and why; refused when everything was. */
+function outcome(deleted: string[], skipped: DeleteBranchesResult['skipped']) {
+  if (!deleted.length) throw new GitError(`Nothing was deleted: ${skipped.map((s) => `${s.name} (${s.why})`).join(', ')}.`);
+  return { deleted, skipped };
 }
 
 /** Run `one` on each item, keeping those it refused with why; refused when it refuses them all. */
 async function each(items: unknown, one: (item: string) => Promise<string>, what: string, label = (item: string) => item) {
-  const list = Array.isArray(items) ? [...new Set(items.filter((x): x is string => typeof x === 'string' && !!x))] : [];
-  if (!list.length) throw new GitError(`Pick the ${what} to delete.`);
+  const list = picked(items, what);
   const deleted: string[] = [];
   const skipped: DeleteBranchesResult['skipped'] = [];
   for (const item of list) {
@@ -226,8 +270,7 @@ async function each(items: unknown, one: (item: string) => Promise<string>, what
       skipped.push({ name: label(item), why: e.why });
     }
   }
-  if (!deleted.length) throw new GitError(`Nothing was deleted: ${skipped.map((s) => `${s.name} (${s.why})`).join(', ')}.`);
-  return { deleted, skipped };
+  return outcome(deleted, skipped);
 }
 
 /**
@@ -241,7 +284,12 @@ export async function deleteBranches(repo: Repo, req: { branches: string[] }): P
     const names = Array.isArray(req.branches) ? req.branches.filter((x): x is string => typeof x === 'string') : [];
     if (here && names.includes(here) && (await localExists(repo, here))) await leave(repo, here, new Set(names));
     const current = await repo.currentBranch();
-    result = await each(req.branches, async (name) => (await deleteOne(repo, name, current), name), 'branches');
+    const list = picked(req.branches, 'branches');
+    const refused = await deleteMany(repo, list, current);
+    result = outcome(
+      list.filter((name) => !refused.has(name)),
+      list.filter((name) => refused.has(name)).map((name) => ({ name, why: refused.get(name)!.why })),
+    );
     repo.pruneLater();
   });
   return { ...done, ...result };

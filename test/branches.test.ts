@@ -186,6 +186,22 @@ test('delete several branches: worktrees are skipped, the rest kept under Recent
   await assert.rejects(deleteBranches(repo, { branches: [] }), /Pick the branches/);
 });
 
+test("delete several branches at once: one that can't be deleted leaves the others to go, and their config goes too", async () => {
+  commit('base', { f: '1\n' });
+  for (const name of ['a', 'b', 'c']) git('branch', name);
+  git('config', 'branch.b.remote', 'origin');
+  git('config', 'branch.b.merge', 'refs/heads/b');
+  git('config', 'branch.c.remote', 'origin');
+  const repo = await Repo.open(dir());
+  // As when another git holds it.
+  write('.git/refs/heads/a.lock', '');
+  const r = await deleteBranches(repo, { branches: ['a', 'b'] });
+  assert.deepEqual([r.deleted, r.skipped.map((s) => [s.name, s.why])], [['b'], [['a', 'it changed meanwhile']]]);
+  assert.equal(git('branch', '--list', 'a', 'b'), 'a');
+  assert.deepEqual((await deletedBranches(repo)).map((d) => d.name), ['b']);
+  assert.equal(git('config', '--get-regexp', '^branch\\.').split('\n').join(' '), 'branch.c.remote origin');
+});
+
 test('delete several branches on their remotes: one that moved since the fetch is skipped', async () => {
   commit('base', { f: '1\n' });
   const remote = t.remote();
