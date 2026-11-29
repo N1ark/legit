@@ -36,16 +36,47 @@ export function overlap(a: string[], b: string[]): number {
   return total ? (2 * common) / total : 1;
 }
 
+/** A line's tokens as `overlap` counts them: how many times each non-whitespace one comes, and their length in all. */
+interface Bag {
+  count: Map<string, number>;
+  total: number;
+}
+
+function bag(s: string): Bag | null {
+  if (s.length > MAX_LENGTH) return null;
+  const count = new Map<string, number>();
+  let total = 0;
+  for (const t of tokenize(s)) {
+    if (SPACE.test(t)) continue;
+    count.set(t, (count.get(t) ?? 0) + 1);
+    total += t.length;
+  }
+  return { count, total };
+}
+
+/** `overlap` of two lines' bags: what each token has in common is the fewer of its counts. */
+function bagOverlap(a: Bag, b: Bag): number {
+  const total = a.total + b.total;
+  const [few, many] = a.count.size <= b.count.size ? [a.count, b.count] : [b.count, a.count];
+  let common = 0;
+  for (const [t, n] of few) {
+    const k = many.get(t);
+    if (k) common += Math.min(n, k) * t.length;
+  }
+  return total ? (2 * common) / total : 1;
+}
+
 /** Index pairs [removed, added] of the lines that were edited into each other, in order. */
 export function pairLines(removed: string[], added: string[]): [number, number][] {
   const m = removed.length;
   const n = added.length;
   if (!m || !n) return [];
   if (m * n > MAX_CELLS) return m === n ? removed.map((_, k) => [k, k]) : [];
-  const ta = removed.map((s) => (s.length > MAX_LENGTH ? null : tokenize(s)));
-  const tb = added.map((s) => (s.length > MAX_LENGTH ? null : tokenize(s)));
+  // Each line's tokens counted once, rather than for each line it's compared with.
+  const ta = removed.map(bag);
+  const tb = added.map(bag);
   const sim = (i: number, j: number) => {
-    const s = ta[i] && tb[j] ? overlap(ta[i]!, tb[j]!) : 0;
+    const s = ta[i] && tb[j] ? bagOverlap(ta[i]!, tb[j]!) : 0;
     return s >= MIN_SIMILARITY ? s : 0;
   };
   // best[i][j]: the most similarity pairing removed[i..] with added[j..] can have, in order.

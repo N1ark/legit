@@ -15,6 +15,20 @@ function bareHash(s: string, noNewline: boolean): number {
   return h;
 }
 
+const space = (c: number) => c === 32 || (c >= 9 && c <= 13);
+
+/** `bare(a) === bare(b)`, without making them. */
+function sameBare(a: string, b: string): boolean {
+  let i = 0;
+  let j = 0;
+  for (;;) {
+    while (i < a.length && space(a.charCodeAt(i))) i++;
+    while (j < b.length && space(b.charCodeAt(j))) j++;
+    if (i === a.length || j === b.length) return i === a.length && j === b.length;
+    if (a.charCodeAt(i++) !== b.charCodeAt(j++)) return false;
+  }
+}
+
 /** Above this many cells, matching is greedy instead of a longest common subsequence. */
 const LCS_CELLS = 1 << 20;
 
@@ -76,6 +90,12 @@ export function whitespacePairs(types: string, text: string[], noNewline: (k: nu
     for (; k < types.length && types[k] !== ' '; k++) (types[k] === '-' ? removed : added).push(k);
     if (!removed.length || !added.length) continue;
     // A line whose hash nothing on the other side shares can't match: it gets a key of its own, not its text.
+    // Reindented (a whole file, often): each removed line is the added one in its place but for whitespace,
+    // so they pair in order, as matching their keys would pair them, without making them.
+    if (removed.length === added.length && removed.every((j, x) => sameBare(text[j], text[added[x]]) && noNewline(j) === noNewline(added[x]))) {
+      removed.forEach((j, x) => out.set(j, added[x]));
+      continue;
+    }
     const ra = removed.map((j) => bareHash(text[j], noNewline(j)));
     const ad = added.map((j) => bareHash(text[j], noNewline(j)));
     const inA = new Set(ra);

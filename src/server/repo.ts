@@ -13,7 +13,7 @@ import type {
 } from '../shared/types.ts';
 import { baseBranch, upstreamBase } from './base.ts';
 import { localBranches, switchBranch } from './branches.ts';
-import { GITLINK, RENAME_ARGS, applyLines, commitDiff, parseDiff } from './diff.ts';
+import { GITLINK, RENAME_ARGS, applyLines, commitDiff, diffTree, parseDiff } from './diff.ts';
 import { Git, GitError, type Merger, type RawCommit, formatIdent, fromUtf8, parseIdent, toUtf8 } from './git.ts';
 import { pickGithubRepo } from './github.ts';
 import { issueRepo } from './gh/context.ts';
@@ -526,7 +526,7 @@ export class Repo {
     // One run of consecutive commits squashes to its newest's tree, whatever merges it holds.
     if (runs.length === 1) {
       const from = (await this.mergedBaseSide(list)) ?? list[0].parents[0] ?? this.git.emptyTree;
-      const { out } = await this.git.run(['diff-tree', ...RENAME_ARGS, from, list.at(-1)!.sha]);
+      const out = await diffTree(this.git, [from, list.at(-1)!.sha]);
       return parseDiff(out.toString('latin1'), key);
     }
     let tree = list[0].tree;
@@ -545,7 +545,7 @@ export class Repo {
     } finally {
       merger.close();
     }
-    const { out } = await this.git.run(['diff-tree', ...RENAME_ARGS, list[0].parents[0] ?? this.git.emptyTree, tree]);
+    const out = await diffTree(this.git, [list[0].parents[0] ?? this.git.emptyTree, tree]);
     return parseDiff(out.toString('latin1'), key);
   }
 
@@ -613,9 +613,7 @@ export class Repo {
     }
     // Many paths are filtered from the whole diff rather than passed to git, as are paths that aren't UTF-8 (arguments are).
     const few = paths && paths.length <= 1000 && paths.every((p) => fromUtf8(toUtf8(p)) === p) ? paths.map(toUtf8) : null;
-    const { out } = await this.git.run(
-      [...(few ? ['--literal-pathspecs'] : []), 'diff-tree', ...RENAME_ARGS, from, to, ...(few ? ['--', ...few] : [])],
-    );
+    const out = await diffTree(this.git, [from, to, ...(few ? ['--', ...few] : [])], RENAME_ARGS, few ? ['--literal-pathspecs'] : []);
     const d = parseDiff(out.toString('latin1'), key);
     if (!paths || few) return d;
     const keep = new Set(paths);
