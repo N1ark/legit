@@ -67,7 +67,7 @@ async function picks(git: Git, shas: unknown, onto: string, where: string): Prom
 /** `commits` replayed onto `onto` in memory; commits whose changes are already there are dropped. Throws on a conflict. */
 async function replay(repo: Repo, commits: RawCommit[], onto: string) {
   const git = repo.git;
-  const committer = await git.committerIdent();
+  const committer = await repo.committer();
   const merger = git.merger();
   let parent = onto;
   let parentTree = await git.treeOf(onto);
@@ -132,7 +132,7 @@ export function copyTo(repo: Repo, req: { shas: string[]; branch: string }): Pro
     await repo.moveRef(ref, old, r.tip, 'cherry-pick');
     await repo.record({ label: `copy to ${name}`, before: old, after: r.tip, ref });
     return done(repo, `Copied ${plural(r.out.length, 'commit')} to ${name}${r.skipped}.`);
-  });
+  }, { commits: true });
 }
 
 /**
@@ -181,5 +181,5 @@ export function cherryPick(repo: Repo, req: { shas: string[] }): Promise<SyncRes
     }
     await repo.record({ label: 'cherry-pick', before: head, after });
     return done(repo, `Cherry-picked ${plural(commits.length, 'commit')} onto ${here}.${back}`, [after]);
-  });
+  }, { commits: true });
 }

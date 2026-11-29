@@ -108,6 +108,14 @@ interface RefView {
 const remoteOf = (view: RefView, names: string[]) =>
   view.remote && names.includes(view.remote) ? view.remote : names.includes('origin') ? 'origin' : (names[0] ?? null);
 
+/** For `exclusive`: the operation writes commits. */
+const WRITES = { commits: true };
+/**
+ * And it only moves HEAD to a commit with the very same files (rewording, splitting: never handed
+ * to git rebase), so the index, and the submodules it says, can't change.
+ */
+const KEEPS_FILES = { commits: true, follow: false };
+
 /** What the commit list shows of a commit. `local`: SHAs not on any remote-tracking branch. */
 export function info(c: RawCommit, local: Set<string>, editable: boolean): CommitInfo {
   let parsed = parsedCommits.get(c);
@@ -175,30 +183,52 @@ export class Repo {
    * Serialise mutating operations. Submodules then follow what the operation did to their commits
    * in the index (follow.ts); `follow: false` for those that only change the index on purpose (staging).
    */
-  exclusive<T>(fn: () => Promise<T>, opts: { follow?: boolean } = {}): Promise<T> {
+  exclusive<T>(fn: () => Promise<T>, opts: { follow?: boolean; commits?: boolean } = {}): Promise<T> {
     const p = this.queue.then(async () => {
-      const before = opts.follow === false ? null : await submoduleSnapshot(this.git).catch(() => null);
-      if (!before) return fn();
-      let r: T;
-      try {
-        r = await fn();
-      } catch (e) {
-        const { notes } = await followSubmodules(before);
-        this.notes.push(...notes);
-        throw e;
+      // `commits`: it writes commits, whose committer is asked for now, alongside the look at submodules.
+      if (opts.commits) {
+        const ident = this.git.committerIdent();
+        ident.catch(() => {});
+        this.identAhead = ident;
       }
-      const { notes, moved } = await followSubmodules(before);
-      if (!notes.length && !moved) return r;
-      // An operation's result says how things are, notes included: as they are now.
-      if (r && typeof r === 'object' && 'state' in r) {
-        const o = r as { state: unknown; note?: string };
-        if (moved) o.state = await this.state().catch(() => o.state);
-        if (notes.length) o.note = [o.note, ...notes].filter(Boolean).join(' ');
-      } else this.notes.push(...notes);
-      return r;
+      try {
+        return await this.following(fn, opts.follow !== false);
+      } finally {
+        this.identAhead = null;
+      }
     });
     this.queue = p.catch(() => {});
     return p;
+  }
+
+  /** The committer of the commits the running operation writes, asked for as it started (see `exclusive`). */
+  private identAhead: Promise<string> | null = null;
+
+  committer(): Promise<string> {
+    return this.identAhead ?? this.git.committerIdent();
+  }
+
+  /** `fn()`, then submodules follow what it did to their commits in the index (when `follow`). */
+  private async following<T>(fn: () => Promise<T>, follow: boolean): Promise<T> {
+    const before = !follow ? null : await submoduleSnapshot(this.git).catch(() => null);
+    if (!before) return fn();
+    let r: T;
+    try {
+      r = await fn();
+    } catch (e) {
+      const { notes } = await followSubmodules(before);
+      this.notes.push(...notes);
+      throw e;
+    }
+    const { notes, moved } = await followSubmodules(before);
+    if (!notes.length && !moved) return r;
+    // An operation's result says how things are, notes included: as they are now.
+    if (r && typeof r === 'object' && 'state' in r) {
+      const o = r as { state: unknown; note?: string };
+      if (moved) o.state = await this.state().catch(() => o.state);
+      if (notes.length) o.note = [o.note, ...notes].filter(Boolean).join(' ');
+    } else this.notes.push(...notes);
+    return r;
   }
 
   async head(): Promise<string | null> {
@@ -622,7 +652,7 @@ export class Repo {
    */
   private async rewrite(label: string, chain: RawCommit[], k: number, items: Item[], keepsTree: boolean): Promise<string[]> {
     const base = chain[k].parents[0] ?? null;
-    const committer = await this.git.committerIdent();
+    const committer = await this.committer();
     let parent = base;
     let parentTree = await this.git.treeOf(base);
     const out: string[] = [];
@@ -810,7 +840,7 @@ export class Repo {
       items[k].author = formatIdent({ ...orig, name: fromUtf8(name), email: fromUtf8(email) });
       const shas = await this.rewrite('edit', chain, k, items, true);
       return this.result(await this.state(), chain.slice(0, k + 1).map((c, i) => [c, shas[i]]), [shas[k]]);
-    });
+    }, KEEPS_FILES);
   }
 
   split(req: SplitRequest): Promise<OpResult> {
@@ -839,7 +869,7 @@ export class Repo {
       const renamed: [RawCommit, string][] = chain.slice(0, k).map((x, i) => [x, shas[i]]);
       renamed.push([c, origSha]);
       return this.result(await this.state(), renamed, [origSha]);
-    });
+    }, KEEPS_FILES);
   }
 
   /** A selection (paths in UTF-8) as a test of whether change `i` of `path` is picked; refuses an empty one. */
@@ -872,7 +902,7 @@ export class Repo {
       const picked = Repo.picker(req.selection, 'remove', diff);
       const tree = await this.buildTree(c, diff, (path, i) => !picked(path, i));
       return this.retree('remove changes', chain, k, tree);
-    });
+    }, WRITES);
   }
 
   /**
@@ -916,7 +946,7 @@ export class Repo {
       const tree = await this.treeWith(c.tree, [`${f.newMode} ${sha}\t${f.path}`]);
       const what = req.text === null ? 'delete line' : 'edit line';
       return this.retree(count > 1 ? `${what}s` : what, chain, k, tree);
-    });
+    }, WRITES);
   }
 
   /**
@@ -939,7 +969,7 @@ export class Repo {
         tree,
         parents: base ? [base] : [],
         author: c.author,
-        committer: await this.git.committerIdent(),
+        committer: await this.committer(),
         extra: c.extra,
         message: c.message,
       });
@@ -1096,7 +1126,7 @@ export class Repo {
           tree: last.tree,
           parents: last.parents,
           author: chain[k].author,
-          committer: await this.git.committerIdent(),
+          committer: await this.committer(),
           extra: chain[k].extra.filter((h) => !h.startsWith('encoding ')),
           message: target.message!,
         });
@@ -1113,7 +1143,7 @@ export class Repo {
       const renamed: [RawCommit, string][] = kept.map((c, i) => [c, shas[i]]);
       for (const i of idx) renamed.push([chain[i], shas.at(-1)!]);
       return this.result(await this.state(), renamed, [shas.at(-1)!]);
-    });
+    }, WRITES);
   }
 
   reorder(req: ReorderRequest): Promise<OpResult> {
@@ -1131,7 +1161,7 @@ export class Repo {
       const shas = await this.rewriteOrStop('reorder', chain, k, moved.map((src) => ({ src })), true, todo);
       if (!shas) return this.result(await this.state(), [], []);
       return this.result(await this.state(), moved.map((c, i) => [c, shas[i]]), []);
-    });
+    }, WRITES);
   }
 
   drop(req: DropRequest): Promise<OpResult> {
@@ -1152,7 +1182,7 @@ export class Repo {
       const shas = await this.rewriteOrStop('drop', chain, k, kept.map((src) => ({ src })), false, todo);
       if (!shas) return this.result(await this.state(), [], []);
       return this.result(await this.state(), kept.map((c, i) => [c, shas[i]]), []);
-    });
+    }, WRITES);
   }
 
   /** `m` can be undone (`side` 'after') or redone ('before'): what it moved is still where it left it. */
