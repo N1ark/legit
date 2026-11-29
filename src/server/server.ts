@@ -25,7 +25,7 @@ import { log, logText } from './log.ts';
 import { profiled, serverTiming, watch } from './profile.ts';
 import { branchCommits, cherryPick, copyTo } from './pick.ts';
 import { onProgress } from './progress.ts';
-import { type TreeWatch, watchTree } from './watch.ts';
+import { type TreeWatch, foldPaths, watchTree } from './watch.ts';
 import {
   abortOp, conflictDiff, continueOp, fetchRemote, markResolved, mergeBranch, resolveBlock, resolveSubmodule, unresolveBlock, pull, rebaseBranch, rebuildBranch, rebuildPlan,
 } from './sync.ts';
@@ -131,8 +131,10 @@ const IDLE_SUMMARIES = 20;
 const IDLE_SUMMARY_BYTES = 2 * 1024 * 1024;
 const IDLE_MS = 60_000;
 
-/** Most changed paths checked for being ignored at once; past that, a change is just assumed to count. */
+/** Most changed paths checked for being ignored at once; past that, their folders are (see `foldPaths`). */
 const MAX_CHECKED = 2000;
+/** How soon after a file changes uncommitted changes are looked at again (an editor's save is over by then). */
+const FIRST_LOOK = 60;
 
 /** Reads that never take the index lock, so they never get in the way of the user's git. */
 const NO_LOCKS = { GIT_OPTIONAL_LOCKS: '0' };
@@ -226,16 +228,21 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
   // coming straight after each look (a build, an install), less and less often, down to every 2 s.
   // Changes only to ignored files (build output, node_modules) can't change what's uncommitted, so they don't count.
   let workTimer: NodeJS.Timeout | undefined;
-  let workDelay = 250;
+  let workDelay = FIRST_LOOK;
   let workAt = 0;
   let changed = new Set<string>();
   let anyChange = false;
   const notifyWork = (path?: string) => {
-    if (path === undefined || changed.size >= MAX_CHECKED) anyChange = true;
-    else changed.add(path);
+    if (path === undefined) anyChange = true;
+    else if (!anyChange && changed.add(path).size > MAX_CHECKED) {
+      // So many (a build): their folders are checked instead, an ignored one holding nothing that counts.
+      const folders = foldPaths(changed, MAX_CHECKED / 2);
+      if (folders) changed = folders;
+      else anyChange = true;
+    }
     if (workTimer) return;
     const before = workDelay;
-    workDelay = Date.now() - workAt < 100 ? Math.min(workDelay * 2, 2000) : 250;
+    workDelay = Date.now() - workAt < 100 ? Math.min(workDelay * 2, 2000) : FIRST_LOOK;
     // Noted once each time it happens: every look at uncommitted changes then may be slow to come.
     if (workDelay === 2000 && before < 2000) {
       const sample = path ?? [...changed][0];
