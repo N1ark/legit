@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -13,7 +13,8 @@ await import('../src/server/gh/mock/index.ts');
 const { checkoutPr } = await import('../src/server/gh/checkout.ts');
 const { Repo } = await import('../src/server/repo.ts');
 
-const tmp = mkdtempSync(join(tmpdir(), 'legit-fork-'));
+// As git gives it back (on macOS the temporary folder is under a symlink, /var -> /private/var).
+const tmp = realpathSync(mkdtempSync(join(tmpdir(), 'legit-fork-')));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 async function demo(name: string) {

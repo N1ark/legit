@@ -13,19 +13,41 @@ import type { PrDiffShow } from '../../shared/gh-prdiff.ts';
  * (the branch list) wait for GitHub.
  */
 const MAX_READS = 3;
+/**
+ * Reads for nothing shown yet (emoji names, for the few messages with a `:shortcode:`): they go after the
+ * others waiting, and never take the last turn, so what's on screen (the commit list's checks and
+ * references, a diff's threads…) doesn't wait behind them for GitHub.
+ */
+const AROUND = new Set(['emojis']);
 let reading = 0;
-const waiting: (() => void)[] = [];
+let readingAround = 0;
+const waiting: { go: () => void; around: boolean }[] = [];
 
-async function readSlot<T>(read: () => Promise<T>): Promise<T> {
-  if (reading < MAX_READS) reading++;
-  // The slot is handed over by the read that ends, so `reading` stays counted.
-  else await new Promise<void>((go) => waiting.push(go));
+/** Start the next read waiting that may go now, if any; true if one did. */
+function nextRead(): boolean {
+  if (reading >= MAX_READS) return false;
+  const i = waiting.findIndex((w) => !w.around);
+  const at = i >= 0 ? i : readingAround < MAX_READS - 1 ? waiting.findIndex((w) => w.around) : -1;
+  if (at < 0) return false;
+  const [w] = waiting.splice(at, 1);
+  reading++;
+  if (w.around) readingAround++;
+  w.go();
+  return true;
+}
+
+async function readSlot<T>(name: string, read: () => Promise<T>): Promise<T> {
+  const around = AROUND.has(name);
+  await new Promise<void>((go) => {
+    waiting.push({ go, around });
+    while (nextRead());
+  });
   try {
     return await read();
   } finally {
-    const next = waiting.shift();
-    if (next) next();
-    else reading--;
+    reading--;
+    if (around) readingAround--;
+    while (nextRead());
   }
 }
 
@@ -35,7 +57,7 @@ export function ghRequest<T>(name: string, query?: Record<string, string | numbe
   for (const [k, v] of Object.entries(query ?? {})) if (v !== null && v !== undefined) q.set(k, String(v));
   const qs = q.size ? `?${q}` : '';
   if (body !== undefined) return request<T>(`/api/gh/${name}${qs}`, body);
-  return readSlot(() => request<T>(`/api/gh/${name}${qs}`));
+  return readSlot(name, () => request<T>(`/api/gh/${name}${qs}`));
 }
 
 /** POST `body` to `/api/gh/<name>`. */
@@ -149,7 +171,13 @@ class Github {
       if (status) {
         const s = await status;
         if (s.n === this.statusN && !sameData(s.status, this.status)) this.status = s.status;
-        if (s.branch === branch && !opts.fresh) pr = s.status.pr;
+        if (s.branch === branch && !opts.fresh && !s.status.prStale) pr = s.status.pr;
+        // What GitHub said a while ago, when nothing's shown yet (the page just loaded): shown until it answers
+        // again, and what follows it (checks, stack, threads) is asked for meanwhile, as it most likely still holds.
+        if (s.branch === branch && !opts.fresh && s.status.prStale && s.status.pr !== undefined && this.pr === undefined && gen === this.gen && this.ready) {
+          this.pr = s.status.pr;
+          this.refreshing = false;
+        }
       }
       if (!this.ready || !branch) {
         if (gen === this.gen) this.pr = null;

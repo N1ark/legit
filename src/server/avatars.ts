@@ -6,7 +6,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { githubToken } from './gh/client.ts';
+import { githubToken, tlsReady } from './gh/client.ts';
 import type { Git } from './git.ts';
 import { githubRepo as repoOf } from './github.ts';
 
@@ -19,8 +19,6 @@ const CACHE_FILE =
 const HIT_TTL = 30 * 24 * 3600 * 1000;
 const MISS_TTL = 7 * 24 * 3600 * 1000;
 const PARALLEL = 4;
-/** How long a request waits for GitHub: what's known is answered then, and the page asks again for the rest. */
-const WAIT = 100;
 
 const NOREPLY = /^(?:(\d+)\+)?([^@]+)@users\.noreply\.github\.com$/i;
 
@@ -64,7 +62,8 @@ async function githubRepo(git: Git): Promise<string | null> {
 /** undefined: couldn't ask (rate limit, network); null: GitHub doesn't know this email. */
 async function lookup(repo: string, email: string): Promise<string | null | undefined> {
   if (Date.now() < limitedUntil) return undefined;
-  const t = await githubToken();
+  // fetch() connects over TLS: once the system's certificates are in (see tlsReady), so the server isn't held up.
+  const [t] = await Promise.all([githubToken(), tlsReady()]);
   try {
     const res = await fetch(
       `https://api.github.com/repos/${repo}/commits?author=${encodeURIComponent(email)}&per_page=1`,
@@ -90,7 +89,15 @@ async function lookup(repo: string, email: string): Promise<string | null | unde
   }
 }
 
-export async function avatars(git: Git, emails: string[]): Promise<Record<string, string | null>> {
+/** How long an answer waits for GitHub's lookups. */
+const WAIT = 500;
+
+/**
+ * Each email's avatar URL (null: none). An email GitHub is still being asked about after `wait` ms is left
+ * out, so those already known show at once rather than after every lookup (seconds, for a repo's first
+ * authors): asking about it again brings it once it's in.
+ */
+export async function avatars(git: Git, emails: string[], wait = WAIT): Promise<Record<string, string | null>> {
   const map = await loadCache();
   const out: Record<string, string | null> = {};
   const todo: string[] = [];
@@ -112,37 +119,45 @@ export async function avatars(git: Git, emails: string[]): Promise<Record<string
     for (const e of todo) out[e] = map.get(e)?.url ?? null;
     return out;
   }
-  const looked = Promise.all(todo.map((e) => look(repo, e, map).then((url) => void (out[e] = url))));
+  const done = new Set<string>();
+  // One that finished meanwhile (asked for by an earlier request) isn't looked up again.
+  const all = Promise.all(todo.map((e) => ((map.get(e)?.at ?? 0) >= now ? done.add(e) : lookupOnce(map, repo, e).then(() => done.add(e)))));
   let timer: NodeJS.Timeout | undefined;
-  await Promise.race([looked, new Promise((r) => (timer = setTimeout(r, WAIT)))]);
+  // With some to show already, they're not held up at all.
+  const known = Object.keys(out).length > 0;
+  await Promise.race([all, new Promise((r) => (timer = setTimeout(r, known ? 0 : wait)))]);
   clearTimeout(timer);
-  // Those still being looked up are left out (and answered when asked again); their lookups go on.
-  return { ...out };
+  // What GitHub said; or, when it couldn't be asked (rate limit, network), what was known before, if anything.
+  for (const e of todo) if (done.has(e)) out[e] = map.get(e)?.url ?? null;
+  return out;
 }
 
-/** Lookups under way, or done in the last minute (so asking again finds those that couldn't be made), by email. */
-const looking = new Map<string, Promise<string | null>>();
-let lookups = 0;
-const turns: (() => void)[] = [];
+/** Lookups under way, by email: one each, however many requests ask about it. */
+const looking = new Map<string, Promise<void>>();
+/** Lookups waiting for one of the `PARALLEL` turns. */
+const queue: (() => void)[] = [];
+let lookingUp = 0;
 
-/** `email`'s avatar from GitHub (null if none, or if it couldn't be asked), PARALLEL lookups at a time across requests. */
-function look(repo: string, email: string, map: Map<string, Entry>): Promise<string | null> {
+/** Look `email` up (or join the lookup under way), keeping GitHub's answer in `map`. */
+function lookupOnce(map: Map<string, Entry>, repo: string, email: string): Promise<void> {
   let p = looking.get(email);
   if (p) return p;
-  p = new Promise<void>((go) => (lookups < PARALLEL ? (lookups++, go()) : turns.push(go)))
-    .then(() => lookup(repo, email))
-    .finally(() => {
-      const next = turns.shift();
-      if (next) next();
-      else lookups--;
-    })
-    .then((url) => {
-      if (url === undefined) return map.get(email)?.url ?? null;
+  p = (async () => {
+    if (lookingUp < PARALLEL) lookingUp++;
+    // The turn is handed over by the lookup that ends, so `lookingUp` stays counted.
+    else await new Promise<void>((go) => queue.push(go));
+    try {
+      const url = await lookup(repo, email);
+      if (url === undefined) return;
       map.set(email, { url, at: Date.now() });
       saveCache(map);
-      return url;
-    });
+    } finally {
+      const next = queue.shift();
+      if (next) next();
+      else lookingUp--;
+      looking.delete(email);
+    }
+  })();
   looking.set(email, p);
-  p.finally(() => setTimeout(() => looking.get(email) === p && looking.delete(email), 60_000).unref());
   return p;
 }

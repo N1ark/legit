@@ -406,7 +406,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     unstage: (b) => repo.unstage(b),
     commit: (b) => repo.commit(b),
     uncommit: () => repo.uncommit(),
-    fetch: () => fetchRemote(repo),
+    fetch: (b) => fetchRemote(repo, b ?? {}),
     pull: (b) => pull(repo, b),
     merge: (b) => mergeBranch(repo, b),
     rebase: (b) => rebaseBranch(repo, b),

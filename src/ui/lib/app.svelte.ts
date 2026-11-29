@@ -836,20 +836,23 @@ class App {
     );
     if (!need.length) return;
     for (const e of need) this.avatarsPending.add(e);
-    request<Record<string, string | null>>('/api/avatars', { emails: need })
+    this.askAvatars(need);
+  }
+
+  /** Ask for `emails`' avatars; those GitHub is still being asked about aren't in the answer, and are asked for again. */
+  private askAvatars(emails: string[]) {
+    request<Record<string, string | null>>('/api/avatars', { emails })
       .then((r) => {
-        // Those GitHub is still being asked about are left out of the answer, which doesn't wait for them: asked again shortly.
-        const later = need.filter((e) => !(e in r));
-        for (const e of later) this.avatarsPending.delete(e);
-        if (later.length) setTimeout(() => this.loadAvatars(later), 500);
+        const later = emails.filter((e) => !(e in r));
+        if (later.length) this.askAvatars(later);
         return Promise.all(
           Object.entries(r).map(async ([email, url]) => {
             this.gotAvatar(email, (url && (await preloadAvatar(url))) || null);
+            this.avatarsPending.delete(email);
           }),
         );
       })
-      .catch(() => {})
-      .finally(() => need.forEach((e) => this.avatarsPending.delete(e)));
+      .catch(() => emails.forEach((e) => this.avatarsPending.delete(e)));
   }
 
   /** Bumped whenever files or the index change, so the changes view reloads. */
@@ -993,9 +996,13 @@ class App {
     this.fetching = true;
     this.userFetching = !background;
     this.fetchTried = Date.now();
+    let moved = true;
     try {
-      await request<SyncResult>('/api/fetch', {});
+      const r = await request<{ moved: boolean; fetchedAt: number | null }>('/api/fetch', {});
       this.fetchError = null;
+      moved = r.moved;
+      // Nothing moved (most fetches): only when it last happened changed, so the state isn't loaded again for it.
+      if (!moved && this.repo) this.repo = { ...this.repo, fetchedAt: r.fetchedAt };
       return true;
     } catch (e) {
       this.fetchError = e instanceof Error ? e.message : String(e);
@@ -1003,8 +1010,7 @@ class App {
       return false;
     } finally {
       this.fetching = this.userFetching = false;
-      // The returned state may be older than one an operation applied meanwhile.
-      await this.refresh();
+      if (moved) await this.refresh();
     }
   }
 
@@ -1031,9 +1037,9 @@ class App {
     if (!base) return toast("There's no default branch to rebase on, or you're on it.");
     if (this.repo?.push) {
       this.fetchingBase = which;
-      const fetched = await this.fetchRemote(true).finally(() => (this.fetchingBase = false));
-      if (!fetched) {
-        toast(`${base.name} may not be the latest: ${this.fetchError}`, {
+      const failed = await this.fetchBase(which).finally(() => (this.fetchingBase = false));
+      if (failed) {
+        toast(`${base.name} may not be the latest: ${failed}`, {
           kind: 'error',
           timeout: 15_000,
           action: { label: 'Rebase anyway', run: () => this.rebaseOnBaseNow(which, base.name) },
@@ -1042,6 +1048,21 @@ class App {
       }
     }
     return this.rebaseOnBaseNow(which, base.name);
+  }
+
+  /**
+   * Fetch only the remote the default branch (`which`) is on, then refresh: another remote, slow or out of
+   * reach, doesn't hold the rebase up. Why it failed, if it did.
+   */
+  private async fetchBase(which: 'base' | 'upstreamBase'): Promise<string | null> {
+    try {
+      await request('/api/fetch', { base: which });
+      return null;
+    } catch (e) {
+      return (this.fetchError = e instanceof Error ? e.message : String(e));
+    } finally {
+      await this.refresh();
+    }
   }
 
   /** `name`: what was asked for, in case the fetch made it no longer worth showing (upstream's caught up with main). */

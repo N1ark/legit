@@ -42,6 +42,42 @@ test("issue links go to the repository forked from: upstream's, ahead of the pus
   assert.equal(await issueRepo(new Map([['origin', 'git@gitlab.com:me/b.git']])), null);
 });
 
+test("avatars: known ones are answered without waiting for GitHub's lookups, which come in when asked again", async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { Git } = await import('../src/server/git.ts');
+  const { avatars } = await import('../src/server/avatars.ts');
+  // With NODE_USE_SYSTEM_CA, lookups first wait for the system's certificates (see tlsReady): not what's timed here.
+  await (await import('../src/server/gh/client.ts')).tlsReady();
+  const dir = mkdtempSync(join(tmpdir(), 'legit-avatars-'));
+  let asked = 0;
+  const real = globalThis.fetch;
+  // A lookup that fails isn't kept, so this leaves the cache on disk as it was.
+  globalThis.fetch = (async () => {
+    asked++;
+    await new Promise((r) => setTimeout(r, 700));
+    throw new Error('offline');
+  }) as typeof fetch;
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', 'git@github.com:o/r.git']);
+    const git = await Git.open(dir);
+    const slow = `slow-${Date.now()}@example.com`;
+    const start = Date.now();
+    assert.deepEqual(await avatars(git, ['hubot@users.noreply.github.com', slow]), { 'hubot@users.noreply.github.com': 'https://github.com/hubot.png' });
+    assert.ok(Date.now() - start < 300, 'the known one is answered at once');
+    // Nothing known to show: the answer waits a little for the lookup, then leaves it out.
+    assert.deepEqual(await avatars(git, [slow], 100), {});
+    assert.deepEqual(await avatars(git, [slow], 2000), { [slow]: null });
+    assert.equal(asked, 1, 'asked about once, however often it was asked for');
+  } finally {
+    globalThis.fetch = real;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("avatars: emails are only looked up for a repository on github.com, not a host that just ends like it", async () => {
   const { mkdtempSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
@@ -49,6 +85,8 @@ test("avatars: emails are only looked up for a repository on github.com, not a h
   const { execFileSync } = await import('node:child_process');
   const { Git } = await import('../src/server/git.ts');
   const { avatars } = await import('../src/server/avatars.ts');
+  // With NODE_USE_SYSTEM_CA, lookups first wait for the system's certificates (see tlsReady): not what's timed here.
+  await (await import('../src/server/gh/client.ts')).tlsReady();
   const dir = mkdtempSync(join(tmpdir(), 'legit-avatars-'));
   const asked: string[] = [];
   const real = globalThis.fetch;
@@ -66,42 +104,6 @@ test("avatars: emails are only looked up for a repository on github.com, not a h
     await avatars(await Git.open(dir), [email]);
     assert.equal(asked.length, 1);
     assert.match(asked[0], /^https:\/\/api\.github\.com\/repos\/o\/r\/commits\?/);
-  } finally {
-    globalThis.fetch = real;
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("avatars: what's known is answered without waiting for GitHub; the rest when asked again, looked up once", async () => {
-  const { mkdtempSync, rmSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
-  const { join } = await import('node:path');
-  const { execFileSync } = await import('node:child_process');
-  const { Git } = await import('../src/server/git.ts');
-  const { avatars } = await import('../src/server/avatars.ts');
-  const dir = mkdtempSync(join(tmpdir(), 'legit-avatars-'));
-  let asked = 0;
-  let answer!: () => void;
-  const answered = new Promise<void>((r) => (answer = r));
-  const real = globalThis.fetch;
-  // GitHub takes its time, then can't be reached (so nothing is cached).
-  globalThis.fetch = (async () => {
-    asked++;
-    await answered;
-    throw new Error('offline');
-  }) as typeof fetch;
-  try {
-    execFileSync('git', ['init', '-q', dir]);
-    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', 'git@github.com:o/r.git']);
-    const git = await Git.open(dir);
-    const known = '42+hubot@users.noreply.github.com';
-    const slow = `slow-${Date.now()}@example.org`;
-    assert.deepEqual(await avatars(git, [known, slow]), { [known]: 'https://avatars.githubusercontent.com/u/42?v=4' });
-    assert.deepEqual(await avatars(git, [slow]), {});
-    answer();
-    await new Promise((r) => setTimeout(r, 10));
-    assert.deepEqual(await avatars(git, [slow]), { [slow]: null });
-    assert.equal(asked, 1);
   } finally {
     globalThis.fetch = real;
     rmSync(dir, { recursive: true, force: true });

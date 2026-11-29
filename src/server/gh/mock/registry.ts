@@ -31,7 +31,12 @@ export function onRest(route: string, fn: RestHandler) {
 /** Every call answered, `GraphQL Name` or `GET /path`, oldest first: what tests count. */
 export const mockCalls: string[] = [];
 
-const latency = () => new Promise((r) => setTimeout(r, 150 + Math.random() * 250));
+/** How long each call takes, in ms: `LEGIT_GITHUB_MOCK_LATENCY=800-2000` (or `=500`) to see how the app does with a slow GitHub. */
+const [LATENCY_MIN, LATENCY_MAX] = (() => {
+  const m = /^(\d+)(?:-(\d+))?$/.exec(process.env.LEGIT_GITHUB_MOCK_LATENCY ?? '');
+  return m ? [Number(m[1]), Number(m[2] ?? m[1])] : [150, 400];
+})();
+const latency = () => new Promise((r) => setTimeout(r, LATENCY_MIN + Math.random() * (LATENCY_MAX - LATENCY_MIN)));
 
 export async function mockGraphql(query: string, vars: Record<string, unknown>): Promise<unknown> {
   const name = /\b(?:query|mutation)\s+(\w+)/.exec(query)?.[1] ?? '';

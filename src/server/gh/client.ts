@@ -4,6 +4,7 @@
 
 import { execFile } from 'node:child_process';
 import https from 'node:https';
+import { Worker } from 'node:worker_threads';
 import zlib from 'node:zlib';
 import { GitError } from '../git.ts';
 import { log } from '../log.ts';
@@ -129,6 +130,35 @@ function networkReason(e: unknown): string {
 // ERR_HTTP2_INVALID_SESSION. A dead keep-alive socket is just dropped, and the retry gets a new one.
 // GitHub closes a connection after ~30s idle, so one is kept for less than that.
 const IDLE = 15_000;
+
+/** The system's certificates are trusted too (NODE_USE_SYSTEM_CA=1, or --use-system-ca). */
+const SYSTEM_CA =
+  process.env.NODE_USE_SYSTEM_CA === '1' || process.execArgv.includes('--use-system-ca') || /--use-system-ca\b/.test(process.env.NODE_OPTIONS ?? '');
+
+let caRead: Promise<void> | null = null;
+
+/**
+ * Resolves once a TLS connection can be opened without holding the server up. Trusting the system's
+ * certificates, Node reads them from the keychain once https (or http, imported as a module) loads (~4s
+ * here), and a TLS connection opened meanwhile blocks the whole server until they're in, every local
+ * request with it. A worker thread asks for them instead, waiting for them in its place (they're kept for
+ * the whole process), so nothing waits but the requests to GitHub.
+ */
+export function tlsReady(): Promise<void> {
+  caRead ??= !SYSTEM_CA
+    ? Promise.resolve()
+    : new Promise<void>((done) => {
+        try {
+          const w = new Worker("require('node:tls').getCACertificates?.('system')", { eval: true });
+          w.once('exit', () => done());
+          w.once('error', () => done());
+        } catch {
+          done();
+        }
+      });
+  return caRead;
+}
+
 const agent = new https.Agent({ keepAlive: true, maxSockets: 8, timeout: IDLE });
 
 // Node's timers stand still while the Mac sleeps, so on waking the agent would still hand out
@@ -146,7 +176,8 @@ function dropIdle(before = Infinity) {
 
 type Init = { method?: string; headers: Record<string, string>; body?: string };
 
-function request(url: URL, init: Init, redirects = 0): Promise<Response> {
+async function request(url: URL, init: Init, redirects = 0): Promise<Response> {
+  await tlsReady();
   return new Promise((done, fail) => {
     const req = https.request(url, {
       agent,
