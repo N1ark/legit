@@ -7,6 +7,7 @@ import { after, beforeEach, test } from 'node:test';
 import { Repo } from '../src/server/repo.ts';
 import { abortOp } from '../src/server/sync.ts';
 import { autostash, restoreAutostash } from '../src/server/carry.ts';
+import { MAX_AGE_MS, MAX_COUNT, pruneRefs } from '../src/server/retention.ts';
 import { existsSync } from 'node:fs';
 
 let dir = '';
@@ -693,6 +694,33 @@ test('old safety refs are pruned, recent and unrelated ones are kept', async () 
     `refs/legit/backups/main/${now - day}-edit`,
     'refs/legit/backups/main/mine',
   ]);
+});
+
+test('a prune with nothing due skips looking, yet prunes each ref as soon as it would have', async () => {
+  const a = commit('one', { f: '1\n' });
+  const day = 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const refs = () => git('for-each-ref', '--format=%(refname)', 'refs/legit').split('\n').filter(Boolean).sort();
+  const dirOf = (n: number) => `refs/legit/backups/b${n}`;
+  // A directory with room for two more, another one whose oldest is due in a day.
+  const lines = [];
+  for (let i = 0; i < MAX_COUNT - 2; i++) lines.push(`create ${dirOf(1)}/${now - 1000 + i}-edit ${a}`);
+  lines.push(`create ${dirOf(2)}/${now - MAX_AGE_MS + day}-edit ${a}`);
+  execFileSync('git', ['update-ref', '--stdin'], { cwd: dir, env, input: lines.join('\n') + '\n' });
+  const repo = await Repo.open(dir);
+  const before = refs();
+  // Each prune is asked for after a ref is made: the third past the room in b1 is over the limit, and pruned.
+  for (let i = 0; i < 3; i++) {
+    git('update-ref', `${dirOf(1)}/${now + i}-edit`, a);
+    await pruneRefs(repo.git, now + i);
+  }
+  assert.equal(git('for-each-ref', '--format=%(refname)', dirOf(1)).split('\n').length, MAX_COUNT);
+  assert.ok(!refs().includes(before[0]), 'the oldest of b1 is pruned');
+  // b2's goes once it's two weeks old.
+  await pruneRefs(repo.git, now + day / 2);
+  assert.ok(refs().some((r) => r.startsWith(dirOf(2))));
+  await pruneRefs(repo.git, now + day + 1);
+  assert.ok(!refs().some((r) => r.startsWith(dirOf(2))));
 });
 
 test('dropping nothing is refused, changing nothing', async () => {
