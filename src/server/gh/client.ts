@@ -7,6 +7,7 @@ import https from 'node:https';
 import zlib from 'node:zlib';
 import { GitError } from '../git.ts';
 import { log } from '../log.ts';
+import { notePart } from '../profile.ts';
 import { mockGraphql, mockResponse, mockRest } from './mock/registry.ts';
 
 export const MOCK = !!process.env.LEGIT_GITHUB_MOCK;
@@ -204,10 +205,12 @@ async function send(path: string, init: Init, safe: boolean): Promise<Response> 
       const res = MOCK ? await mockResponse(path, init) : await request(new URL(`https://api.github.com${path}`), init);
       noteLimits(path, res);
       const ms = Date.now() - start;
+      notePart('GitHub', ms, what, true);
       if (res.status >= 400) log(`${what}: ${res.status} after ${ms}ms`);
       else if (ms > SLOW) log(`${what}: took ${ms}ms`);
       return res;
     } catch (e) {
+      notePart('GitHub', Date.now() - start, what, true);
       log(`${what}: failed after ${Date.now() - start}ms (${networkReason(e)})`);
       // The other pooled connections most likely died the same way (the network changed): the
       // retry, and the requests after it, get new ones rather than one of those.

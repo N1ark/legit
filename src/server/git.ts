@@ -10,6 +10,7 @@ import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
 import { join, resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
+import { noteGit, notePart } from './profile.ts';
 
 export class GitError extends Error {
   /** Lets the UI offer a way out, e.g. 'not-integrated' for a force push it can retry. */
@@ -58,14 +59,21 @@ const queued: (() => void)[] = [];
  * on screen, rather than waiting behind every request before it as dozens of processes share the CPU.
  */
 export function run(cwd: string, args: string[], opts: RunOpts = {}): Promise<RunResult> {
-  if (opts.timeout) return spawnGit(cwd, args, opts);
-  return new Promise<void>((go) => (running < MAX_RUNNING ? (running++, go()) : queued.push(go)))
-    .then(() => spawnGit(cwd, args, opts))
-    .finally(() => {
-      const next = queued.pop();
-      if (next) next();
-      else running--;
-    });
+  const asked = performance.now();
+  let started = asked;
+  const ran = opts.timeout
+    ? spawnGit(cwd, args, opts)
+    : new Promise<void>((go) => (running < MAX_RUNNING ? (running++, go()) : queued.push(go)))
+        .then(() => {
+          started = performance.now();
+          return spawnGit(cwd, args, opts);
+        })
+        .finally(() => {
+          const next = queued.pop();
+          if (next) next();
+          else running--;
+        });
+  return ran.finally(() => noteGit(args, started - asked, performance.now() - started));
 }
 
 function spawnGit(cwd: string, args: string[], opts: RunOpts): Promise<RunResult> {
@@ -537,10 +545,11 @@ class ObjectReader {
     const p = this.proc ?? this.start();
     p.ref();
     (p.stdout as unknown as Handle).ref();
-    return new Promise((done, fail) => {
+    const start = performance.now();
+    return new Promise<Map<string, { type: string; data: Buffer }>>((done, fail) => {
       this.waiting.push({ names, next: 0, res, done, fail });
       p.stdin!.write(names.join('\n') + '\n');
-    });
+    }).finally(() => notePart('git cat-file --batch', performance.now() - start, `git cat-file --batch (${names.length} object${names.length === 1 ? '' : 's'})`));
   }
 
   private start() {
@@ -670,10 +679,11 @@ export class Merger {
     if (base === onto || onto === pick) return Promise.resolve({ tree: pick });
     if (base === pick) return Promise.resolve({ tree: onto });
     if (!this.proc) this.start();
-    return new Promise((done, fail) => {
+    const start = performance.now();
+    return new Promise<PickResult>((done, fail) => {
       this.waiting.push({ done, fail });
       this.proc!.stdin!.write(`${base} -- ${onto} ${pick}\n`);
-    });
+    }).finally(() => notePart('git merge-tree --stdin', performance.now() - start));
   }
 
   close() {

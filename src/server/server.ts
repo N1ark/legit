@@ -22,6 +22,7 @@ import { openInZed, openUrl } from './editor.ts';
 import { generatedPaths } from './generated.ts';
 import { Git, GitError, fromUtf8 } from './git.ts';
 import { log, logText } from './log.ts';
+import { profiled, serverTiming, watch } from './profile.ts';
 import { branchCommits, cherryPick, copyTo } from './pick.ts';
 import { onProgress } from './progress.ts';
 import { type TreeWatch, watchTree } from './watch.ts';
@@ -164,6 +165,7 @@ const NOT_STATE = /[\\/](?:objects|logs|hooks|lfs|info|worktrees)(?:[\\/]|$)/;
 
 export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close: () => void }> {
   warmGithub(repo);
+  watch();
   const clients = new Set<ServerResponse>();
   /** Summaries' JSON by settings and key, least recently used first. */
   const summaries = new Map<string, string>();
@@ -232,7 +234,13 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     if (path === undefined || changed.size >= MAX_CHECKED) anyChange = true;
     else changed.add(path);
     if (workTimer) return;
+    const before = workDelay;
     workDelay = Date.now() - workAt < 100 ? Math.min(workDelay * 2, 2000) : 250;
+    // Noted once each time it happens: every look at uncommitted changes then may be slow to come.
+    if (workDelay === 2000 && before < 2000) {
+      const sample = path ?? [...changed][0];
+      log(`Files keep changing${sample ? ` (${sample}, …)` : ''}: uncommitted changes are looked at again every 2s until they settle`);
+    }
     workTimer = setTimeout(async () => {
       workTimer = undefined;
       workAt = Date.now();
@@ -638,7 +646,17 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     const path = url.pathname;
     if (path === '/' && !isGone()) warmGithub(repo);
     try {
-      if (path.startsWith('/api/')) await api(req, res, path, url.searchParams);
+      if (path.startsWith('/api/') && path !== '/api/events' && path !== '/api/logs') {
+        await profiled(`${req.method} ${path}${url.search}`, (t) => {
+          // Each response says how long the server took over it, for the page's log to compare with its own wait.
+          const writeHead = res.writeHead;
+          res.writeHead = function (this: ServerResponse, ...args: Parameters<typeof writeHead>) {
+            if (!res.headersSent) res.setHeader('server-timing', serverTiming(t));
+            return writeHead.apply(this, args);
+          } as typeof writeHead;
+          return api(req, res, path, url.searchParams);
+        });
+      } else if (path.startsWith('/api/')) await api(req, res, path, url.searchParams);
       else if (opts.dev) opts.dev(req, res, () => send(res, 404, { error: 'Not found' }));
       else await staticFile(res, path);
     } catch (e) {
