@@ -33,7 +33,8 @@ test("listing again asks git only for the patches of files that changed, and lis
   await sleep(2100);
   const look = async () => shown((await workDiff(repo, '')).diff);
   assert.deepEqual(await look(), await fresh());
-  assert.deepEqual(patches.splice(0), [[]]);
+  // The first look names the files that changed (a rename by both its paths), so git looks at no other.
+  assert.deepEqual(patches.splice(0), [['--', 'a', 'b', 'c', 'd']]);
   assert.deepEqual(await look(), await fresh());
   assert.deepEqual(patches.splice(0), []);
 
@@ -44,19 +45,20 @@ test("listing again asks git only for the patches of files that changed, and lis
   assert.deepEqual(await look(), await fresh());
   assert.deepEqual(patches.splice(0), [['--', 'b', 'x', 'é']]);
 
-  // A changed .gitattributes can change any file's patch: all of them are asked for again.
+  // A changed .gitattributes can change any file's patch: all of them are asked for again (an untracked
+  // one is only known once untracked files are listed, after the patches are asked for: so asked again).
   write('.gitattributes', 'a -diff\n');
   await sleep(2100);
   const binary = await look();
   assert.deepEqual(binary, await fresh());
   assert.equal(binary.find((f) => f.path === 'a')!.binary, true);
   assert.deepEqual(patches.splice(0), [[]]);
-  // As does a new commit.
+  // As does a new commit (each file that differs from it, by name).
   write('e', 'e\n');
   git('add', 'e');
   git('commit', '-qm', 'more', '--', 'e');
   assert.deepEqual(await look(), await fresh());
-  assert.deepEqual(patches.splice(0), [[]]);
+  assert.deepEqual(patches.splice(0), [['--', 'a', 'b', 'c', 'd', 'x', 'é']]);
   // A rename that no longer reads as one is a deletion and a file added.
   await sleep(2100);
   await look();

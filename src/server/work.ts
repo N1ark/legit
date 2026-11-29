@@ -85,6 +85,8 @@ const listed = new WeakMap<Git, { files: Map<string, Known>; untracked: Map<stri
 /** Each file's part of the HEAD-to-working-tree diff (as parsed, before a listing adds to it) by its `stamp`, and what else it depends on. */
 interface Patches {
   context: string;
+  /** The untracked .gitattributes files' part of it. */
+  attrs: string;
   byStamp: Map<string, FileDiff>;
 }
 
@@ -136,21 +138,27 @@ const statOf = (file: string) => stat(file, { bigint: true }).then((st) => `${st
 /**
  * What every file's patch also follows from: HEAD, git's config and attributes files, and the
  * working tree's .gitattributes that differ from HEAD's. Any change and the whole diff is asked for again.
+ * Untracked .gitattributes are apart (`attrsOf`), so the patches needn't wait for untracked files to be listed.
  */
-async function contextOf(git: Git, stamps: (string | null)[], records: Raw[], untracked: string[]): Promise<string> {
+async function contextOf(git: Git, stamps: (string | null)[], records: Raw[]): Promise<string> {
   const xdg = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
   const files = [
     join(git.commonDir, 'config'), join(git.gitDir, 'config.worktree'), join(git.commonDir, 'info', 'attributes'),
     process.env.GIT_CONFIG_GLOBAL || join(homedir(), '.gitconfig'), join(xdg, 'git', 'config'), join(xdg, 'git', 'attributes'),
   ];
-  const attrs = (p: string) => p === '.gitattributes' || p.endsWith('/.gitattributes');
-  const [head, ...stats] = await Promise.all([
-    git.headState().then((h) => h.head ?? ''),
-    ...files.map(statOf),
-    ...untracked.filter(attrs).map((p) => statOf(join(git.root, Buffer.from(p, 'latin1').toString('utf8'))).then((st) => `${p} ${st}`)),
-  ]);
-  const changed = records.flatMap((r, k) => (r.paths.some(attrs) ? [stamps[k] ?? randomBytes(8).toString('hex')] : []));
+  const [head, ...stats] = await Promise.all([git.headState().then((h) => h.head ?? ''), ...files.map(statOf)]);
+  const changed = records.flatMap((r, k) => (r.paths.some(isAttrs) ? [stamps[k] ?? randomBytes(8).toString('hex')] : []));
   return [head, ...stats, ...changed].join('\0');
+}
+
+const isAttrs = (p: string) => p === '.gitattributes' || p.endsWith('/.gitattributes');
+
+/** The untracked .gitattributes files' part of what patches follow from. */
+async function attrsOf(git: Git, untracked: string[]): Promise<string> {
+  const stats = await Promise.all(
+    untracked.filter(isAttrs).map((p) => statOf(join(git.root, Buffer.from(p, 'latin1').toString('utf8'))).then((st) => `${p} ${st}`)),
+  );
+  return stats.join('\0');
 }
 
 /** `f` is the file record `r` lists, as `r` lists it. */
@@ -162,10 +170,15 @@ const sameFile = (f: FileDiff, r: Raw) => {
 /**
  * The diff from HEAD to the working tree (`diff-index` with patches), asking git only for the
  * patches of files that changed since the last listing (`last`). What it was made from, for the next.
+ * `untracked`, the untracked files (listed meanwhile), only says whether an untracked .gitattributes
+ * changed: the patches are asked for as if none did, and all of them again if one did.
  */
-async function headToFiles(git: Git, key: string, records: Raw[], untracked: string[], last?: Patches): Promise<{ d: CommitDiff; patches: Patches }> {
+async function headToFiles(git: Git, key: string, records: Raw[], untracked: Promise<string[]>, last?: Patches): Promise<{ d: CommitDiff; patches: Patches }> {
+  const attrs = untracked.then((u) => attrsOf(git, u));
+  // Awaited below, once the patches are in.
+  attrs.catch(() => {});
   const stamps = await Promise.all(records.map((r) => stampOf(git.root, r)));
-  const context = await contextOf(git, stamps, records, untracked);
+  const context = await contextOf(git, stamps, records);
   const byStamp = new Map<string, FileDiff>();
   const kept: FileDiff[] = [];
   const want: number[] = [];
@@ -177,29 +190,37 @@ async function headToFiles(git: Git, key: string, records: Raw[], untracked: str
     } else want.push(k);
   });
   const paths = want.flatMap((k) => records[k].paths);
-  // Arguments reach git as UTF-8: a path that isn't can't be named.
-  const whole = want.length > MAX_REDIFFED || kept.length === 0 || paths.some((p) => fromUtf8(toUtf8(p)) !== p);
+  // Arguments reach git as UTF-8: a path that isn't can't be named. Named, a few files' patches don't
+  // have git look at every other file again (even with none kept: the first listing, or files just saved).
+  const whole = want.length > MAX_REDIFFED || paths.some((p) => fromUtf8(toUtf8(p)) !== p);
   // Unquoted paths, so each patch's header names its file (see parseDiff).
   const diff = async (paths: string[] | null) =>
     parseDiff(
       (await git.run(['-c', 'core.quotePath=false', ...(paths ? ['--literal-pathspecs'] : []), 'diff-index', ...RENAME_ARGS, 'HEAD', ...(paths ? ['--', ...paths] : [])], { env: NO_LOCKS })).out.toString('latin1'),
       key,
     );
-  if (!whole && !want.length) return { d: { sha: key, files: sortFiles(kept) }, patches: { context, byStamp } };
-  let d = await diff(whole ? null : paths.map(toUtf8));
-  // Asked for by name, a file must come as it was listed (a rename paired the same way, say), or the whole diff is.
-  if (!whole && (d.files.length !== want.length || !want.every((k) => d.files.some((f) => sameFile(f, records[k]))))) {
-    d = await diff(null);
+  const again = () => {
     byStamp.clear();
     kept.length = 0;
+    return diff(null);
+  };
+  let d: CommitDiff = { sha: key, files: [] };
+  if (whole || want.length) {
+    d = await diff(whole ? null : paths.map(toUtf8));
+    // Asked for by name, a file must come as it was listed (a rename paired the same way, say), or the whole diff is.
+    const named = new Map(d.files.map((f) => [f.path, f]));
+    if (!whole && (d.files.length !== want.length || !want.every((k) => { const f = named.get(records[k].paths.at(-1)!); return !!f && sameFile(f, records[k]); }))) d = await again();
   }
+  // An untracked .gitattributes changed: what was kept may not be what git says now.
+  const attrsNow = await attrs;
+  if (kept.length && last?.attrs !== attrsNow) d = await again();
   const at = new Map(records.map((r, k) => [r.paths.at(-1)!, k]));
   // Each kept as parsed: a listing adds to the copy it shows.
   for (const f of d.files) {
     const k = at.get(f.path);
     if (k !== undefined && stamps[k] !== null && sameFile(f, records[k])) byStamp.set(stamps[k]!, { ...f });
   }
-  return { d: { sha: key, files: sortFiles([...kept, ...d.files]) }, patches: { context, byStamp } };
+  return { d: { sha: key, files: sortFiles([...kept, ...d.files]) }, patches: { context, attrs: attrsNow, byStamp } };
 }
 
 /** Paths in a `--raw -z` listing, with their records; a rename's under its new path, with its old one last. */
@@ -304,27 +325,32 @@ export async function workDiff(git: Git, key: string): Promise<{ diff: CommitDif
     const records = rawRecords(c.out);
     return trackedStatus(git, [...stagedFiles(records).keys()]).then((status) => ({ records, status }));
   });
-  const [raw, cached, { records, status: first }, others, subStatus] = await Promise.all([
-    git.run(['diff-index', '-r', '-z', '-M', '--full-index', '--raw', 'HEAD'], { env: NO_LOCKS }),
+  // A folder listed with its slash is a git repository of its own, nested here.
+  const nested = new Set<string>();
+  const others = git.run(['ls-files', '--others', '--exclude-standard', '-z'], { env: NO_LOCKS }).then(
+    (r) =>
+      new Set(
+        r.out
+          .toString('latin1')
+          .split('\0')
+          .filter(Boolean)
+          .map((p) => (p.endsWith('/') ? (nested.add(p.slice(0, -1)), p.slice(0, -1)) : p)),
+      ),
+  );
+  const raw = git.run(['diff-index', '-r', '-z', '-M', '--full-index', '--raw', 'HEAD'], { env: NO_LOCKS }).then((r) => rawList(r.out));
+  // The patches are asked for as soon as what changed is known, while untracked files are still being listed (the longer wait).
+  const patching = raw.then((rawFiles) => headToFiles(git, key, rawFiles, others.then((u) => [...u]), last?.patches));
+  const [rawFiles, cached, { records, status: first }, untrackedPaths, subStatus, { d, patches }] = await Promise.all([
+    raw,
     listing,
     staging,
-    git.run(['ls-files', '--others', '--exclude-standard', '-z'], { env: NO_LOCKS }),
+    others,
     submoduleStatus(git),
+    patching,
   ]);
-  const rawFiles = rawList(raw.out);
   // Without .gitmodules, what's going on in a submodule is what status says of it.
   const links = subStatus || !first.asked ? [] : rawFiles.map((r) => r.paths.at(-1)!).filter((p, k) => isLink(rawFiles[k]) && !first.asked!.has(p));
   const status = links.length ? await trackedStatus(git, [...first.asked!, ...links]) : first;
-  // A folder listed with its slash is a git repository of its own, nested here.
-  const nested = new Set<string>();
-  const untrackedPaths = new Set(
-    others.out
-      .toString('latin1')
-      .split('\0')
-      .filter(Boolean)
-      .map((p) => (p.endsWith('/') ? (nested.add(p.slice(0, -1)), p.slice(0, -1)) : p)),
-  );
-  const { d, patches } = await headToFiles(git, key, rawFiles, [...untrackedPaths], last?.patches);
   d.files = d.files.filter((f) => f.hunks.length || f.binary || f.oldMode !== f.newMode || f.status !== 'M');
   // Paths whose file differs from HEAD's, and so (when nothing of it is staged) from the index's.
   const differs = new Set(d.files.flatMap((f) => (f.oldPath === undefined ? [f.path] : [f.path, f.oldPath])));
