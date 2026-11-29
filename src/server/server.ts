@@ -32,7 +32,7 @@ import {
 import { addWorktree, fallbackWorktrees, findWorktree, removeWorktree, worktrees } from './worktrees.ts';
 import { cloneInfo, cloneRepo, cloned } from './clone.ts';
 import { checkoutPr } from './gh/checkout.ts';
-import type { CommitDiff, FileContents, RepoGone, SettingsInfo } from '../shared/types.ts';
+import type { CommitDiff, FileContents, RepoGone, RepoState, SettingsInfo } from '../shared/types.ts';
 import type { Repo } from './repo.ts';
 import { submoduleGitDir, subDir } from './submodules.ts';
 import { submoduleLog, submodulePaths } from './submodules.ts';
@@ -130,6 +130,14 @@ const MAX_SUMMARY_BYTES = 16 * 1024 * 1024;
 const IDLE_SUMMARIES = 20;
 const IDLE_SUMMARY_BYTES = 2 * 1024 * 1024;
 const IDLE_MS = 60_000;
+/**
+ * The state worked out ahead for a page coming back (see `ahead`): once things are quiet this long, and not more
+ * often than every `AHEAD_EVERY`, twice as long after each time (files changing now and then in a repository
+ * nobody looks at don't keep it busy), up to `AHEAD_MAX`.
+ */
+const AHEAD_QUIET = 1000;
+const AHEAD_EVERY = 10_000;
+const AHEAD_MAX = 30 * 60_000;
 
 /** Most changed paths checked for being ignored at once; past that, a change is just assumed to count. */
 const MAX_CHECKED = 2000;
@@ -255,6 +263,8 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     if (root !== repo.git.root) return;
     for (const c of clients) c.write(`event: progress\ndata: ${JSON.stringify(p)}\n\n`);
   });
+  /** Counts every event the watches below see, ignored or not, and every request that may change something (see `ahead`). */
+  let changes = 0;
   // Out of watches (too many folders for the system's limit): the page is told to look again whenever it's focused.
   let blind = false;
   const lost = (e: Error) => {
@@ -273,6 +283,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     repo.git.root,
     (rel) => !NESTED_GIT.test(rel) || SUB_GIT_DIRS.test(rel),
     (name) => {
+      happened();
       if (name !== undefined && NESTED_GIT.test(name)) {
         // A submodule's commit or checkout changing changes how it shows here (another repository's doesn't).
         if (SUB_GIT_STATE.test(name) && !name.endsWith('.lock')) {
@@ -297,6 +308,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
         d,
         (rel) => /^(refs|rebase-merge|rebase-apply|info)(\/|$)/.test(rel) || (MODULES.test(rel) && !NOT_STATE.test(rel)),
         (name = '') => {
+          happened();
           // A pull request fetched to be read (gh/prdiff.ts) changes nothing shown.
           if (name.endsWith('.lock') || /^refs[\\/]worktree[\\/]legit[\\/]pull[\\/]/.test(name)) return;
           if (MODULES.test(name)) {
@@ -309,6 +321,52 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       ),
     );
   }
+
+  // The state a page asks for first, worked out ahead: as the server starts (while the window opens, or the
+  // browser, and the page loads) and a moment after its pages have left (the app keeps the server for coming
+  // back). It's handed out only if nothing happened since it began (`changes`), and the watches still work;
+  // otherwise the state is worked out afresh, as it always is once a page is there.
+  let ahead: { changes: number; state: Promise<RepoState | null> } | null = null;
+  let aheadTimer: NodeJS.Timeout | undefined;
+  let aheadAt = 0;
+  let aheadEvery = AHEAD_EVERY;
+  const workAhead = () => {
+    aheadTimer = undefined;
+    if (clients.size || gone || blind) return;
+    if (aheadAt) aheadEvery = Math.min(aheadEvery * 2, AHEAD_MAX);
+    aheadAt = Date.now();
+    ahead = { changes, state: repo.state().catch(() => null) };
+    // And the diff of the commit a page shows first (unless it had another selected): HEAD's, which never changes.
+    void repo.git.headState().then(async ({ head }) => head && (await summary(await repo.diff(head)))).catch(() => {});
+  };
+  /** Again once things have been quiet for a moment, and not more often than every `aheadEvery`. */
+  const aheadSoon = () => {
+    clearTimeout(aheadTimer);
+    aheadTimer = setTimeout(workAhead, Math.max(AHEAD_QUIET, aheadAt + aheadEvery - Date.now())).unref();
+  };
+  /** A page has been on this server: only then is the state worked out again, for one coming back. */
+  let shown = false;
+  function happened() {
+    changes++;
+    if (shown && !clients.size && !gone) aheadSoon();
+  }
+  /** What the page asking now can be given, if anything: the state worked out ahead, if it's still how things are. */
+  async function takeAhead(): Promise<RepoState | null> {
+    const a = ahead;
+    ahead = null;
+    clearTimeout(aheadTimer);
+    if (!a || a.changes !== changes || blind) return null;
+    const state = await a.state;
+    if (a.changes !== changes || blind || !state) return null;
+    given = changes;
+    return state;
+  }
+  /**
+   * `changes` when a state worked out ahead was last given out. What happened since, a page that wasn't watching
+   * yet is told about once it is: a change made just before (the watches hear of it a moment later) shows.
+   */
+  let given: number | null = null;
+  workAhead();
 
   const ops: Record<string, (body: any) => Promise<unknown>> = {
     edit: (b) => repo.edit(b),
@@ -467,7 +525,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       req.on('close', () => (clients.delete(res), leaveIfUnwatched(), idleSoon()));
       return;
     }
-    if (path === '/api/state') return send(res, 200, await repo.state());
+    if (path === '/api/state') return send(res, 200, (await takeAhead()) ?? (await repo.state()));
     if (path === '/api/backups') return send(res, 200, await repo.backups());
     if (path === '/api/discarded') return send(res, 200, await discarded(repo.git));
     if (path === '/api/branches') return send(res, 200, await repo.branches());
@@ -486,7 +544,15 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
       res.write(blind ? 'data: blind\n\n' : ': hi\n\n');
       clients.add(res);
-      req.on('close', () => (clients.delete(res), leaveIfUnwatched()));
+      shown = true;
+      aheadEvery = AHEAD_EVERY;
+      if (given !== null && given !== changes) res.write('data: work\n\n');
+      given = null;
+      req.on('close', () => {
+        clients.delete(res);
+        leaveIfUnwatched();
+        if (!clients.size && !gone) aheadSoon();
+      });
       return;
     }
     if (path === '/api/avatars' && req.method === 'POST') {
@@ -644,6 +710,8 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     if (req.headers.host !== origin) return send(res, 403, { error: 'Forbidden' });
     const url = new URL(req.url ?? '/', 'http://x');
     const path = url.pathname;
+    // What it does may change what the state worked out ahead says.
+    if (req.method !== 'GET') changes++;
     if (path === '/' && !isGone()) warmGithub(repo);
     try {
       if (path.startsWith('/api/') && path !== '/api/events' && path !== '/api/logs') {
@@ -682,6 +750,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
           clearTimeout(rescanTimer);
           clearInterval(checking);
           clearTimeout(goneTimer);
+          clearTimeout(aheadTimer);
           clearTimeout(idleTimer);
           stopProgress();
           for (const c of clients) c.end();
