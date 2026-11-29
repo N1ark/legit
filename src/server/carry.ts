@@ -81,9 +81,15 @@ export async function moveWork(repo: Repo, from: string, to: string, label: stri
     await setRef();
     return null;
   }
-  await refresh(git);
-  // What `git switch` does: fine when nothing uncommitted is in a file that changes.
-  const plain = await git.run(['read-tree', '-m', '-u', from, to], { allowFail: true });
+  // What `git switch` does: fine when nothing uncommitted is in a file that changes. It only looks at
+  // the files that change, and refuses (changing nothing) when one's stat data is out of date, so the
+  // whole index is refreshed (which looks at every file) only then, to try again.
+  const twoWay = () => git.run(['read-tree', '-m', '-u', from, to], { allowFail: true });
+  let plain = await twoWay();
+  if (plain.code !== 0) {
+    await refresh(git);
+    plain = await twoWay();
+  }
   if (plain.code === 0) {
     try {
       await setRef();
