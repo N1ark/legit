@@ -270,6 +270,21 @@ function counts(hunks: Hunk[]) {
   return c;
 }
 
+/**
+ * Count `d`'s files' rows ahead of `summarize`, a few milliseconds at a time, so that the git processes
+ * working out the rest of the summary meanwhile (which files are generated) aren't kept waiting for their
+ * output to be read.
+ */
+export async function precount(d: CommitDiff): Promise<void> {
+  let since = performance.now();
+  for (const f of d.files) {
+    counts(f.hunks);
+    if (performance.now() - since < 8) continue;
+    await new Promise(setImmediate);
+    since = performance.now();
+  }
+}
+
 /** File list with exact row counts and widths, but no content (utf8 for display). `syntax`: grammars by path. */
 export function summarize(d: CommitDiff, generated: Set<string>, syntax = new Map<string, string>()): DiffSummary {
   return {

@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { basename, extname, join, normalize, sep } from 'node:path';
-import { fileBytes, fileContent, fileSizes, oldLines, summarize } from './diff.ts';
+import { fileBytes, fileContent, fileSizes, oldLines, precount, summarize } from './diff.ts';
 import { imageType, renderKind } from '../shared/files.ts';
 import { avatars } from './avatars.ts';
 import './gh/mock/index.ts';
@@ -420,7 +420,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     const paths = d.files.map((f) => f.path);
     // A squash's attributes are its newest commit's, a range's its new side's.
     const source = work ? null : d.sha.replace(/^[sqr]/, '').split(/[-.]/)[0];
-    const [generated, sizes] = await Promise.all([generatedPaths(repo.git, source, paths, settings.collapse), fileSizes(repo.git, d)]);
+    const [generated, sizes] = await Promise.all([generatedPaths(repo.git, source, paths, settings.collapse), fileSizes(repo.git, d), precount(d)]);
     const s = summarize(d, generated, syntaxes(settings.syntax, paths));
     for (const [k, size] of sizes) Object.assign(s.files[k], size);
     // A snapshot's key changes with any file: the UI keeps what it loaded of the others by their tokens.
