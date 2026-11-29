@@ -99,7 +99,8 @@ async function highlight(path: string, hunks: HunkData[], syntax?: string) {
   if (!highlightable(hunks)) return null;
   // Tree-sitter when the file has a grammar and it loads (tried on the first hunk), else Prism.
   let tokenizeSide: (lines: string[]) => Promise<Seg[][]> | Seg[][];
-  const first = syntax && hunks.length ? await treeSitter(syntax, hunks[0].text.filter((_, k) => hunks[0].types[k] !== '-')) : null;
+  // (The first hunk's new side, which is then not tokenized again.)
+  let first = syntax && hunks.length ? await treeSitter(syntax, hunks[0].text.filter((_, k) => hunks[0].types[k] !== '-')) : null;
   if (first) tokenizeSide = async (lines) => (await treeSitter(syntax!, lines)) ?? lines.map(() => []);
   else {
     if (!lang) return null;
@@ -121,7 +122,8 @@ async function highlight(path: string, hunks: HunkData[], syntax?: string) {
   for (const h of hunks) {
     offsets[r++] = data.length; // hunk header: no tokens
     const oldSide = await tokenizeSide(h.text.filter((_, k) => h.types[k] !== '+'));
-    const newSide = await tokenizeSide(h.text.filter((_, k) => h.types[k] !== '-'));
+    const newSide = first ?? (await tokenizeSide(h.text.filter((_, k) => h.types[k] !== '-')));
+    first = null;
     let o = 0;
     let n = 0;
     for (let k = 0; k < h.text.length; k++) {
