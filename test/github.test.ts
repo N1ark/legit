@@ -71,3 +71,39 @@ test("avatars: emails are only looked up for a repository on github.com, not a h
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("avatars: what's known is answered without waiting for GitHub; the rest when asked again, looked up once", async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { Git } = await import('../src/server/git.ts');
+  const { avatars } = await import('../src/server/avatars.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'legit-avatars-'));
+  let asked = 0;
+  let answer!: () => void;
+  const answered = new Promise<void>((r) => (answer = r));
+  const real = globalThis.fetch;
+  // GitHub takes its time, then can't be reached (so nothing is cached).
+  globalThis.fetch = (async () => {
+    asked++;
+    await answered;
+    throw new Error('offline');
+  }) as typeof fetch;
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', 'git@github.com:o/r.git']);
+    const git = await Git.open(dir);
+    const known = '42+hubot@users.noreply.github.com';
+    const slow = `slow-${Date.now()}@example.org`;
+    assert.deepEqual(await avatars(git, [known, slow]), { [known]: 'https://avatars.githubusercontent.com/u/42?v=4' });
+    assert.deepEqual(await avatars(git, [slow]), {});
+    answer();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(await avatars(git, [slow]), { [slow]: null });
+    assert.equal(asked, 1);
+  } finally {
+    globalThis.fetch = real;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

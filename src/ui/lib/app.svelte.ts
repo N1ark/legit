@@ -828,13 +828,17 @@ class App {
     if (!need.length) return;
     for (const e of need) this.avatarsPending.add(e);
     request<Record<string, string | null>>('/api/avatars', { emails: need })
-      .then((r) =>
-        Promise.all(
+      .then((r) => {
+        // Those GitHub is still being asked about are left out of the answer, which doesn't wait for them: asked again shortly.
+        const later = need.filter((e) => !(e in r));
+        for (const e of later) this.avatarsPending.delete(e);
+        if (later.length) setTimeout(() => this.loadAvatars(later), 500);
+        return Promise.all(
           Object.entries(r).map(async ([email, url]) => {
             this.gotAvatar(email, (url && (await preloadAvatar(url))) || null);
           }),
-        ),
-      )
+        );
+      })
       .catch(() => {})
       .finally(() => need.forEach((e) => this.avatarsPending.delete(e)));
   }

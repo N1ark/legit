@@ -19,6 +19,8 @@ const CACHE_FILE =
 const HIT_TTL = 30 * 24 * 3600 * 1000;
 const MISS_TTL = 7 * 24 * 3600 * 1000;
 const PARALLEL = 4;
+/** How long a request waits for GitHub: what's known is answered then, and the page asks again for the rest. */
+const WAIT = 100;
 
 const NOREPLY = /^(?:(\d+)\+)?([^@]+)@users\.noreply\.github\.com$/i;
 
@@ -110,21 +112,37 @@ export async function avatars(git: Git, emails: string[]): Promise<Record<string
     for (const e of todo) out[e] = map.get(e)?.url ?? null;
     return out;
   }
-  let changed = false;
-  for (let k = 0; k < todo.length; k += PARALLEL) {
-    await Promise.all(
-      todo.slice(k, k + PARALLEL).map(async (e) => {
-        const url = await lookup(repo, e);
-        if (url === undefined) {
-          out[e] = map.get(e)?.url ?? null;
-          return;
-        }
-        out[e] = url;
-        map.set(e, { url, at: Date.now() });
-        changed = true;
-      }),
-    );
-  }
-  if (changed) saveCache(map);
-  return out;
+  const looked = Promise.all(todo.map((e) => look(repo, e, map).then((url) => void (out[e] = url))));
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([looked, new Promise((r) => (timer = setTimeout(r, WAIT)))]);
+  clearTimeout(timer);
+  // Those still being looked up are left out (and answered when asked again); their lookups go on.
+  return { ...out };
+}
+
+/** Lookups under way, or done in the last minute (so asking again finds those that couldn't be made), by email. */
+const looking = new Map<string, Promise<string | null>>();
+let lookups = 0;
+const turns: (() => void)[] = [];
+
+/** `email`'s avatar from GitHub (null if none, or if it couldn't be asked), PARALLEL lookups at a time across requests. */
+function look(repo: string, email: string, map: Map<string, Entry>): Promise<string | null> {
+  let p = looking.get(email);
+  if (p) return p;
+  p = new Promise<void>((go) => (lookups < PARALLEL ? (lookups++, go()) : turns.push(go)))
+    .then(() => lookup(repo, email))
+    .finally(() => {
+      const next = turns.shift();
+      if (next) next();
+      else lookups--;
+    })
+    .then((url) => {
+      if (url === undefined) return map.get(email)?.url ?? null;
+      map.set(email, { url, at: Date.now() });
+      saveCache(map);
+      return url;
+    });
+  looking.set(email, p);
+  p.finally(() => setTimeout(() => looking.get(email) === p && looking.delete(email), 60_000).unref());
+  return p;
 }
