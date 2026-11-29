@@ -4,7 +4,7 @@ import { utimesSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { CommitDiff } from '../src/shared/types.ts';
 import { Git, type RunOpts } from '../src/server/git.ts';
-import { workDiff } from '../src/server/work.ts';
+import { shownWork, unwatchWork, watchWork, workChanged, workCounts, workDiff } from '../src/server/work.ts';
 import { setup } from './util.ts';
 
 const t = setup();
@@ -33,7 +33,8 @@ test("listing again asks git only for the patches of files that changed, and lis
   await sleep(2100);
   const look = async () => shown((await workDiff(repo, '')).diff);
   assert.deepEqual(await look(), await fresh());
-  assert.deepEqual(patches.splice(0), [[]]);
+  // The first look names the files that changed (a rename by both its paths), so git looks at no other.
+  assert.deepEqual(patches.splice(0), [['--', 'a', 'b', 'c', 'd']]);
   assert.deepEqual(await look(), await fresh());
   assert.deepEqual(patches.splice(0), []);
 
@@ -44,19 +45,20 @@ test("listing again asks git only for the patches of files that changed, and lis
   assert.deepEqual(await look(), await fresh());
   assert.deepEqual(patches.splice(0), [['--', 'b', 'x', 'é']]);
 
-  // A changed .gitattributes can change any file's patch: all of them are asked for again.
+  // A changed .gitattributes can change any file's patch: all of them are asked for again (an untracked
+  // one is only known once untracked files are listed, after the patches are asked for: so asked again).
   write('.gitattributes', 'a -diff\n');
   await sleep(2100);
   const binary = await look();
   assert.deepEqual(binary, await fresh());
   assert.equal(binary.find((f) => f.path === 'a')!.binary, true);
   assert.deepEqual(patches.splice(0), [[]]);
-  // As does a new commit.
+  // As does a new commit (each file that differs from it, by name).
   write('e', 'e\n');
   git('add', 'e');
   git('commit', '-qm', 'more', '--', 'e');
   assert.deepEqual(await look(), await fresh());
-  assert.deepEqual(patches.splice(0), [[]]);
+  assert.deepEqual(patches.splice(0), [['--', 'a', 'b', 'c', 'd', 'x', 'é']]);
   // A rename that no longer reads as one is a deletion and a file added.
   await sleep(2100);
   await look();
@@ -116,4 +118,55 @@ test('listing uncommitted changes looks at only the staged files a second time, 
   write('d', 'd\n');
   assert.deepEqual(await stages(), [['a', 'none'], ['b', 'all'], ['c', 'some'], ['d', 'some']]);
   assert.deepEqual(statuses.splice(0), [['b', 'c', 'd']]);
+});
+
+test('watched, a look at uncommitted changes is given again until a change is seen, or the index or HEAD changes', async () => {
+  const { git, write, commit } = t;
+  commit('base', { a: 'a\n', b: 'b\n' });
+  write('a', 'A\n');
+  const repo = await Git.open(t.dir);
+  let looks = 0;
+  const run = repo.run.bind(repo);
+  repo.run = (args: string[], opts?: RunOpts) => {
+    if (args[0] === 'status' || args.includes('--others')) looks++;
+    return run(args, opts);
+  };
+  const counts = async () => (await workCounts(repo)).counts;
+  const listed = async () => (await shownWork(repo)).diff.files.map((f) => [f.path, f.stage]);
+  const one = { staged: 0, unstaged: 1, untracked: 0 };
+  // Unwatched, every look is a new one.
+  await counts();
+  await counts();
+  assert.equal(looks, 2);
+  watchWork(repo);
+  try {
+    looks = 0;
+    // Asked together or one after the other: one look.
+    assert.deepEqual(await Promise.all([counts(), counts()]), [one, one]);
+    assert.deepEqual(await listed(), [['a', 'none']]);
+    assert.deepEqual(await counts(), one);
+    assert.deepEqual(await listed(), [['a', 'none']]);
+    assert.equal(looks, 2);
+    // A file changing, as the watcher says.
+    write('n', 'n\n');
+    workChanged(repo);
+    assert.deepEqual(await counts(), { staged: 0, unstaged: 1, untracked: 1 });
+    assert.deepEqual(await listed(), [['a', 'none'], ['n', 'none']]);
+    // The index changing (staging), told or not.
+    git('add', 'a');
+    assert.deepEqual(await counts(), { staged: 1, unstaged: 0, untracked: 1 });
+    assert.deepEqual(await listed(), [['a', 'all'], ['n', 'none']]);
+    // HEAD moving.
+    git('commit', '-qm', 'a');
+    assert.deepEqual(await counts(), { staged: 0, unstaged: 0, untracked: 1 });
+    assert.deepEqual(await listed(), [['n', 'none']]);
+    // No longer watched: looked at again.
+    unwatchWork(repo);
+    looks = 0;
+    await counts();
+    await counts();
+    assert.equal(looks, 2);
+  } finally {
+    unwatchWork(repo);
+  }
 });

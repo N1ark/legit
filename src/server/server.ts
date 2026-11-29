@@ -25,7 +25,8 @@ import { log, logText } from './log.ts';
 import { profiled, serverTiming, watch } from './profile.ts';
 import { branchCommits, cherryPick, copyTo } from './pick.ts';
 import { onProgress } from './progress.ts';
-import { type TreeWatch, watchTree } from './watch.ts';
+import { type TreeWatch, foldPaths, watchTree } from './watch.ts';
+import { unwatchWork, watchWork, workChanged } from './work.ts';
 import {
   abortOp, conflictDiff, continueOp, fetchRemote, markResolved, mergeBranch, resolveBlock, resolveSubmodule, unresolveBlock, pull, rebaseBranch, rebuildBranch, rebuildPlan,
 } from './sync.ts';
@@ -131,8 +132,10 @@ const IDLE_SUMMARIES = 20;
 const IDLE_SUMMARY_BYTES = 2 * 1024 * 1024;
 const IDLE_MS = 60_000;
 
-/** Most changed paths checked for being ignored at once; past that, a change is just assumed to count. */
+/** Most changed paths checked for being ignored at once; past that, their folders are (see `foldPaths`). */
 const MAX_CHECKED = 2000;
+/** How soon after a file changes uncommitted changes are looked at again (an editor's save is over by then). */
+const FIRST_LOOK = 60;
 
 /** Reads that never take the index lock, so they never get in the way of the user's git. */
 const NO_LOCKS = { GIT_OPTIONAL_LOCKS: '0' };
@@ -162,6 +165,13 @@ const SUB_GIT_STATE = /(?:^.+[\\/]\.git|(?:^|[\\/])modules[\\/].+)[\\/](?:HEAD|i
 /** Submodules' git dirs in a git dir's modules folder, without what's big and busy in them. */
 const MODULES = /^modules(?:[\\/]|$)/;
 const NOT_STATE = /[\\/](?:objects|logs|hooks|lfs|info|worktrees)(?:[\\/]|$)/;
+/**
+ * What in a git dir can't change what's uncommitted: objects, reflogs, and refs other than branches;
+ * and the index, which work.ts checks itself (by its stat) before giving a look at it again.
+ */
+const NOT_WORK = /^(?:objects|logs|refs[\\/](?:remotes|tags|legit|worktree[\\/]legit)|FETCH_HEAD$|index(?:\.lock)?$)(?:[\\/]|$)/;
+/** Operations that change only the index (staging): what's looked at after them is new by the index's stat, and stays so. */
+const INDEX_ONLY = new Set(['/api/stage', '/api/unstage']);
 
 export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close: () => void }> {
   warmGithub(repo);
@@ -179,7 +189,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
   // pages are told where to go instead. Checked as files change, as requests come and fail, and now and then.
   let gone: Promise<RepoGone> | null = null;
   const watchers: TreeWatch[] = [];
-  const stopWatching = () => watchers.splice(0).forEach((w) => w.stop());
+  const stopWatching = () => (unwatchWork(repo.git), watchers.splice(0).forEach((w) => w.stop()));
   const isGone = (): boolean => {
     if (gone) return true;
     if (!repo.gone()) return false;
@@ -226,16 +236,21 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
   // coming straight after each look (a build, an install), less and less often, down to every 2 s.
   // Changes only to ignored files (build output, node_modules) can't change what's uncommitted, so they don't count.
   let workTimer: NodeJS.Timeout | undefined;
-  let workDelay = 250;
+  let workDelay = FIRST_LOOK;
   let workAt = 0;
   let changed = new Set<string>();
   let anyChange = false;
   const notifyWork = (path?: string) => {
-    if (path === undefined || changed.size >= MAX_CHECKED) anyChange = true;
-    else changed.add(path);
+    if (path === undefined) anyChange = true;
+    else if (!anyChange && changed.add(path).size > MAX_CHECKED) {
+      // So many (a build): their folders are checked instead, an ignored one holding nothing that counts.
+      const folders = foldPaths(changed, MAX_CHECKED / 2);
+      if (folders) changed = folders;
+      else anyChange = true;
+    }
     if (workTimer) return;
     const before = workDelay;
-    workDelay = Date.now() - workAt < 100 ? Math.min(workDelay * 2, 2000) : 250;
+    workDelay = Date.now() - workAt < 100 ? Math.min(workDelay * 2, 2000) : FIRST_LOOK;
     // Noted once each time it happens: every look at uncommitted changes then may be slow to come.
     if (workDelay === 2000 && before < 2000) {
       const sample = path ?? [...changed][0];
@@ -258,6 +273,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
   // Out of watches (too many folders for the system's limit): the page is told to look again whenever it's focused.
   let blind = false;
   const lost = (e: Error) => {
+    unwatchWork(repo.git);
     if (isGone()) return;
     if (!blind) log(`Changes made outside legit won't show until the window is focused: ${e.message}`);
     blind = true;
@@ -269,10 +285,13 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     clearTimeout(rescanTimer);
     rescanTimer = setTimeout(() => tree.rescan(), 500);
   };
+  // Uncommitted changes looked at before this can be given again until something changes (see work.ts).
+  watchWork(repo.git);
   const tree = watchTree(
     repo.git.root,
     (rel) => !NESTED_GIT.test(rel) || SUB_GIT_DIRS.test(rel),
     (name) => {
+      workChanged(repo.git);
       if (name !== undefined && NESTED_GIT.test(name)) {
         // A submodule's commit or checkout changing changes how it shows here (another repository's doesn't).
         if (SUB_GIT_STATE.test(name) && !name.endsWith('.lock')) {
@@ -297,6 +316,8 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
         d,
         (rel) => /^(refs|rebase-merge|rebase-apply|info)(\/|$)/.test(rel) || (MODULES.test(rel) && !NOT_STATE.test(rel)),
         (name = '') => {
+          // Objects, reflogs and refs other than branches change nothing uncommitted.
+          if (!NOT_WORK.test(name)) workChanged(repo.git);
           // A pull request fetched to be read (gh/prdiff.ts) changes nothing shown.
           if (name.endsWith('.lock') || /^refs[\\/]worktree[\\/]legit[\\/]pull[\\/]/.test(name)) return;
           if (MODULES.test(name)) {
@@ -645,6 +666,9 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     const url = new URL(req.url ?? '/', 'http://x');
     const path = url.pathname;
     if (path === '/' && !isGone()) warmGithub(repo);
+    // What's uncommitted, as looked at before an operation or while it runs, isn't given again after it.
+    const changing = req.method === 'POST';
+    if (changing) workChanged(repo.git);
     try {
       if (path.startsWith('/api/') && path !== '/api/events' && path !== '/api/logs') {
         await profiled(`${req.method} ${path}${url.search}`, (t) => {
@@ -666,6 +690,8 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       const known = e instanceof GitError;
       log(`${req.method} ${path}${url.search}:`, known ? e.message : e);
       send(res, known ? 409 : 500, { error: e instanceof Error ? e.message : String(e), ...(known && e.code ? { code: e.code } : {}) });
+    } finally {
+      if (changing && !INDEX_ONLY.has(path)) workChanged(repo.git);
     }
   });
 

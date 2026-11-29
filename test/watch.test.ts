@@ -48,6 +48,28 @@ test('changes to ignored files tell the page nothing; to a tracked file inside a
   }
 });
 
+test('a build writing thousands of files into an ignored folder tells the page nothing; a tracked file among them does', async () => {
+  mkdirSync(join(t.dir, 'out'));
+  t.commit('one', { f: '1\n', '.gitignore': 'target/\nout/\n' });
+  t.write('out/kept', 'k\n');
+  t.git('add', '-f', 'out/kept');
+  t.git('commit', '-qm', 'kept');
+  const s = await serve(await Repo.open(t.dir), { port: 0, dist: t.tmp() });
+  try {
+    await sleep(300);
+    const build = (n: number) => {
+      for (let i = 0; i < n; i++) {
+        if (i < 40) mkdirSync(join(t.dir, `target/debug/deps/d${i}`), { recursive: true });
+        t.write(`target/debug/deps/d${i % 40}/f${i}.o`, String(i));
+      }
+    };
+    assert.deepEqual(await eventsDuring(s.url, () => build(3000)), []);
+    assert.deepEqual(await eventsDuring(s.url, () => (build(3000), t.write('out/kept', 'changed\n'))), ['work']);
+  } finally {
+    s.close();
+  }
+});
+
 test('folders made after the server started are watched too, and commits from a terminal are seen', async () => {
   t.commit('one', { f: '1\n' });
   const s = await serve(await Repo.open(t.dir), { port: 0, dist: t.tmp() });
@@ -183,8 +205,8 @@ test('files changing nonstop (a build) tell the page less and less often, not on
       }, 25);
     });
     clearInterval(timer);
-    // 750 ms of changes, every 25 ms: a look after 250 ms, then 500 (then 1000, past the end).
-    assert.ok(events.length >= 1 && events.length <= 3, `${events.length} events`);
+    // 750 ms of changes, every 25 ms: a look after 60 ms, then 120, 240 and 480 (the last past the end).
+    assert.ok(events.length >= 1 && events.length <= 4, `${events.length} events`);
   } finally {
     s.close();
   }

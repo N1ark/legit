@@ -254,6 +254,15 @@ class App {
     this.fetched = { text, repo: this.repo! };
   }
 
+  /**
+   * Show the state an operation run outside `op` brought back (staging, as picks are made) instead of
+   * asking for it again; with a refresh on its way (which may have started before it), that refresh is waited for as before.
+   */
+  took(r: OpResult) {
+    if (this.gone || this.busy || this.refreshing) return void this.refresh();
+    this.applyResult(r);
+  }
+
   private setRepo(repo: RepoState, focus?: string[]) {
     const first = !this.repo;
     // Kept by another repository's page on this origin (its port used again): none of it applies here.
