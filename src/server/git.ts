@@ -53,10 +53,15 @@ export function gitFailure(cwd: string, args: string[], err: string, code: numbe
   return new GitError(`git ${args[0]} failed: ${err.trim() || `exit ${code}`}`);
 }
 
-/** Subcommands that may run the user's hooks (or reach the network): always the `git` a terminal would run. */
+/**
+ * Subcommands that may run the user's hooks (reference-transaction and post-index-change included) or reach the
+ * network: always the `git` a terminal would run.
+ */
 const VIA_PATH = new Set([
-  'am', 'branch', 'checkout', 'cherry-pick', 'clone', 'commit', 'fetch', 'gc', 'ls-remote', 'maintenance', 'merge', 'pull',
-  'push', 'rebase', 'remote', 'reset', 'restore', 'revert', 'stash', 'submodule', 'switch', 'tag', 'update-ref', 'worktree',
+  'add', 'am', 'apply', 'branch', 'checkout', 'checkout-index', 'cherry-pick', 'clone', 'commit', 'fetch', 'gc', 'hook',
+  'ls-remote', 'maintenance', 'merge', 'mv', 'notes', 'pack-refs', 'pull', 'push', 'read-tree', 'rebase', 'remote', 'replace',
+  'reset', 'restore', 'revert', 'rm', 'stash', 'submodule', 'switch', 'symbolic-ref', 'tag', 'update-index', 'update-ref',
+  'worktree',
 ]);
 
 /**
