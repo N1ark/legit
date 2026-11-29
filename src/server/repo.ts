@@ -611,6 +611,8 @@ export class Repo {
     let parentTree = await this.git.treeOf(base);
     const out: string[] = [];
     const merger = this.git.merger();
+    // Many commits are written as one pack.
+    this.git.packNext();
     try {
       for (const item of items.toReversed()) {
         const c = item.src;

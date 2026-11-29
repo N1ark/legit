@@ -73,6 +73,8 @@ async function replay(repo: Repo, commits: RawCommit[], onto: string) {
   let parentTree = await git.treeOf(onto);
   const out: string[] = [];
   let dropped = 0;
+  // Many commits are written as one pack.
+  git.packNext();
   try {
     for (const c of commits) {
       const tree = await repo.pickOrThrow(merger, await git.treeOf(c.parents[0] ?? null), parentTree, c);

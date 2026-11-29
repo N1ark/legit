@@ -8,7 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { noteGit, notePart } from './profile.ts';
 
@@ -174,6 +174,11 @@ function serializeCommit(c: Omit<RawCommit, 'sha'>): Buffer {
   return Buffer.from(s + '\n' + c.message, 'latin1');
 }
 
+type PackType = 'blob' | 'tree' | 'commit';
+const PACK_TYPES: Record<PackType, number> = { commit: 1, tree: 2, blob: 3 };
+/** Objects written together that go into a pack rather than a file each (see `packNext`). */
+const PACK_MIN = 256;
+
 const HEX = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** Parsed commits kept (a long history scrolled through would otherwise stay in memory); others are read again. */
 const MAX_COMMITS = 10_000;
@@ -193,6 +198,8 @@ export class Git {
   private commits = new Map<string, RawCommit>();
   private written = new Set<string>();
   private pending: Promise<void>[] = [];
+  /** Objects held for one pack at the next `flush()` (see `packNext`). */
+  private packing: { sha: string; type: PackType; data: Buffer }[] | null = null;
   /** Refs live in a reftable rather than files: always ask git. */
   private reftable: boolean;
   private packed: { key: string; refs: Map<string, string> } | null = null;
@@ -458,27 +465,63 @@ export class Git {
    * Write an object straight into the object store, skipping a git process.
    * The SHA is returned immediately; call `flush()` before git needs to see the object.
    */
-  writeObject(type: 'blob' | 'tree' | 'commit', data: Buffer): string {
-    const full = Buffer.concat([Buffer.from(`${type} ${data.length}\0`), data]);
-    const sha = createHash(this.hashAlgo).update(full).digest('hex');
-    const dir = join(this.objectsDir, sha.slice(0, 2));
-    const file = join(dir, sha.slice(2));
-    if (!this.written.has(sha) && !existsSync(file)) {
+  writeObject(type: PackType, data: Buffer): string {
+    const sha = createHash(this.hashAlgo).update(`${type} ${data.length}\0`).update(data).digest('hex');
+    if (!this.written.has(sha) && !existsSync(this.loosePath(sha))) {
       this.written.add(sha);
-      this.pending.push(
-        (async () => {
-          await mkdir(dir, { recursive: true });
-          const tmp = join(dir, `tmp_obj_legit_${randomBytes(6).toString('hex')}`);
-          await writeFile(tmp, deflateSync(full, { level: 1 }), { mode: 0o444 });
-          await rename(tmp, file);
-        })(),
-      );
+      if (this.packing) this.packing.push({ sha, type, data });
+      else this.pending.push(this.writeLoose(sha, type, data));
     }
     return sha;
   }
 
+  private loosePath(sha: string) {
+    return join(this.objectsDir, sha.slice(0, 2), sha.slice(2));
+  }
+
+  private async writeLoose(sha: string, type: PackType, data: Buffer) {
+    const file = this.loosePath(sha);
+    await mkdir(dirname(file), { recursive: true });
+    const tmp = join(dirname(file), `tmp_obj_legit_${randomBytes(6).toString('hex')}`);
+    await writeFile(tmp, deflateSync(Buffer.concat([Buffer.from(`${type} ${data.length}\0`), data]), { level: 1 }), { mode: 0o444 });
+    await rename(tmp, file);
+  }
+
+  /**
+   * The objects written until the next `flush()` go into one pack, through `git index-pack` (which
+   * checks each), rather than a file each: for hundreds of them at once (a long history rewritten),
+   * which then also read back faster. Fewer than PACK_MIN are written loose anyway.
+   */
+  packNext() {
+    this.packing ??= [];
+  }
+
+  private async writePack(objects: { type: PackType; data: Buffer }[]) {
+    const head = Buffer.alloc(12);
+    head.write('PACK', 'latin1');
+    head.writeUInt32BE(2, 4);
+    head.writeUInt32BE(objects.length, 8);
+    const parts = [head];
+    for (const { type, data } of objects) {
+      // Type and size: 4 bits of size in the first byte, then 7 per byte, each but the last with its top bit set.
+      let size = data.length;
+      const bytes = [(PACK_TYPES[type] << 4) | (size & 15)];
+      for (size = Math.floor(size / 16); size; size = Math.floor(size / 128)) {
+        bytes[bytes.length - 1] |= 0x80;
+        bytes.push(size & 0x7f);
+      }
+      parts.push(Buffer.from(bytes), deflateSync(data, { level: 1 }));
+    }
+    const pack = Buffer.concat(parts);
+    await this.run(['index-pack', '--stdin'], { input: Buffer.concat([pack, createHash(this.hashAlgo).update(pack).digest()]) });
+  }
+
   /** Wait for pending object writes. */
   async flush() {
+    const packing = this.packing;
+    this.packing = null;
+    if (packing && packing.length >= PACK_MIN) this.pending.push(this.writePack(packing));
+    else for (const { sha, type, data } of packing ?? []) this.pending.push(this.writeLoose(sha, type, data));
     const pending = this.pending.splice(0);
     try {
       await Promise.all(pending);

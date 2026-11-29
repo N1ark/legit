@@ -50,3 +50,30 @@ test('a git that times out ends then, its own processes too (a remote helper or 
   assert.equal(r.code, -1);
   assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
 });
+
+test('many objects written together go into one pack that git reads; a few are written loose', async () => {
+  t.commit('one', { f: '1\n' });
+  const git = await Git.open(t.dir);
+  const tree = t.git('rev-parse', 'HEAD^{tree}');
+  let parent = t.git('rev-parse', 'HEAD');
+  const inPack = () => t.git('count-objects', '-v').match(/^in-pack: (\d+)/m)?.[1];
+  const big = Buffer.from('y'.repeat(70_000) + '\n');
+  git.packNext();
+  const blobs = [git.writeObject('blob', big), git.writeObject('blob', Buffer.alloc(0))];
+  for (let i = 0; i < 300; i++) {
+    const ident = 'Ann <ann@x.org> 1700000000 +0000';
+    parent = git.writeCommit({ tree, parents: [parent], author: ident, committer: ident, extra: [], message: `c${i}\n` });
+  }
+  await git.flush();
+  assert.equal(t.git('rev-list', '--count', parent), '301');
+  assert.equal(t.git('cat-file', '-s', blobs[0]), String(big.length));
+  assert.equal(t.git('cat-file', '-s', blobs[1]), '0');
+  assert.equal(inPack(), '302');
+  t.git('fsck', '--no-dangling');
+  // A few, asked for the same way, are files of their own.
+  git.packNext();
+  const few = git.writeObject('blob', Buffer.from('few\n'));
+  await git.flush();
+  assert.equal(t.git('cat-file', 'blob', few), 'few');
+  assert.equal(inPack(), '302');
+});
