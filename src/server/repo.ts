@@ -31,8 +31,9 @@ import { followSubmodules, submoduleSnapshot } from './follow.ts';
 /** How many commits to show, and how many past the first merge (not editable). */
 const LIMIT = 1000;
 const PAST_MERGE = 20;
-/** How many older commits each scroll loads, and how many of a merge's commits are listed. */
+/** How many older commits each scroll loads (at most, when asked for more: going to one far down), and how many of a merge's commits are listed. */
 const PAGE = 200;
+const MAX_PAGE = 20_000;
 const MERGED = 500;
 const BACKUPS = 'refs/legit/backups';
 /** Parsed diffs kept, and about how much memory they may take together. */
@@ -224,7 +225,7 @@ export class Repo {
     const refs = Promise.all([this.refView(branch), this.git.remotes()]);
     const pushing = head && branch ? refs.then(([view, remotes]) => this.pushInfo(branch, view, remotes.names)) : Promise.resolve(null);
     const basing = refs.then(([view, remotes]) => baseBranch(this.git, branch, head, { remote: remoteOf(view, remotes.names), refs: view.remotes }));
-    const [[, remotes], { counts: work }, sync, stashed, push, canUndo, canRedo, base, upstreamMain, unpushed, commits, github] = await Promise.all([
+    const [[, remotes], { counts: work }, sync, stashed, push, canUndo, canRedo, base, upstreamMain, commits, github] = await Promise.all([
       refs,
       counting,
       syncState(this, counting.then((c) => c.unmerged)),
@@ -234,8 +235,7 @@ export class Repo {
       this.applies(stacks.redo.at(-1), 'before', head),
       basing,
       branch ? Promise.all([refs, basing]).then(([[view, remotes], b]) => upstreamBase(this.git, head, b, remoteOf(view, remotes.names), view.remotes)) : null,
-      head ? refs.then(([view]) => this.unpushed(head, LIMIT, view)) : [],
-      head ? this.git.firstParent(head, LIMIT).then((list) => this.git.loadCommits(list)) : [],
+      head ? refs.then(([view]) => this.listing(head, view)) : [],
       Promise.all([refs, pushing]).then(([[, r], p]) => issueRepo(r.urls, p?.remote)),
     ]);
     const state: RepoState = {
@@ -243,7 +243,7 @@ export class Repo {
       name: basename(this.git.root),
       branch,
       head,
-      commits: [],
+      commits: [...commits],
       blocked: head ? this.blocked() : 'This branch has no commits yet.',
       canUndo,
       canRedo,
@@ -256,17 +256,41 @@ export class Repo {
       base,
       upstreamBase: upstreamMain,
     };
-    if (!head) return state;
-
-    const local = new Set(unpushed);
-    let editable = true;
-    let past = 0;
-    for (const c of commits) {
-      if (c.parents.length > 1) editable = false;
-      if (!editable && past++ > PAST_MERGE) break;
-      state.commits.push(info(c, local, editable));
-    }
     return state;
+  }
+
+  /**
+   * HEAD's commits as the list shows them, ahead of the rest of the state, which waits for git status
+   * (seconds, in a big tree): the page shows them as soon as they're in.
+   */
+  async commitList(): Promise<Pick<RepoState, 'head' | 'commits' | 'blocked'>> {
+    const { head } = await this.git.headState();
+    if (!head) return { head, commits: [], blocked: 'This branch has no commits yet.' };
+    return { head, commits: [...(await this.listing(head, await this.remoteRefs()))], blocked: this.blocked() };
+  }
+
+  /**
+   * The commits `state()` lists, newest first: the first-parent history down to a little past its first
+   * merge. Kept while HEAD and the remotes don't move, so the state and `commitList` asked together share it.
+   */
+  private listing(head: string, view: Pick<RefView, 'remotes' | 'fingerprint'>): Promise<CommitInfo[]> {
+    return this.git.memo(
+      `listing ${head} ${view.fingerprint}`,
+      async () => {
+        const [unpushed, commits] = await Promise.all([this.unpushed(head, LIMIT, view), this.git.firstParent(head, LIMIT).then((list) => this.git.loadCommits(list))]);
+        const local = new Set(unpushed);
+        const out: CommitInfo[] = [];
+        let editable = true;
+        let past = 0;
+        for (const c of commits) {
+          if (c.parents.length > 1) editable = false;
+          if (!editable && past++ > PAST_MERGE) break;
+          out.push(info(c, local, editable));
+        }
+        return out;
+      },
+      true,
+    );
   }
 
   /** The branch's upstream, and every remote-tracking ref (read again only once they may have changed: see `remotesStamp`). */
@@ -347,7 +371,7 @@ export class Repo {
    * Of the first `n` commits of `sha`'s first-parent history, those on no remote-tracking branch
    * (`rev-list --first-parent --max-count=<n> <sha> --not --remotes`), cached while the remotes don't move.
    */
-  private unpushed(sha: string, n: number, view: RefView): Promise<string[]> {
+  private unpushed(sha: string, n: number, view: Pick<RefView, 'remotes' | 'fingerprint'>): Promise<string[]> {
     if (!view.remotes.size) return this.git.firstParent(sha, n);
     return this.git.memo(
       `unpushed ${sha} ${n} ${view.fingerprint}`,
@@ -359,18 +383,20 @@ export class Repo {
   /**
    * First-parent history older than `sha` (the oldest commit shown so far), newest first.
    * It's never editable: it's past what `state()` lists. `pushed`: `sha` is on a remote, so all of it is.
+   * `n` commits, a page by default.
    */
-  async older(sha: string, pushed = false): Promise<OlderCommits> {
+  async older(sha: string, pushed = false, n = PAGE): Promise<OlderCommits> {
+    const page = Math.max(1, Math.min(MAX_PAGE, Math.floor(n) || PAGE));
     // Walked from `sha` itself, so a shallow clone's boundary ends the history instead of naming a parent it doesn't have.
     const [walk, unpushed] = await Promise.all([
-      this.git.firstParent(sha, PAGE + 2),
-      pushed ? '' : this.git.text(['rev-list', '--first-parent', `--max-count=${PAGE + 2}`, sha, '--not', '--remotes']),
+      this.git.firstParent(sha, page + 2),
+      pushed ? '' : this.git.text(['rev-list', '--first-parent', `--max-count=${page + 2}`, sha, '--not', '--remotes']),
     ]);
     const list = walk.slice(1);
     if (!list.length) return { commits: [], more: false };
     const local = new Set(unpushed.split('\n'));
     const commits = await this.git.loadCommits(list);
-    return { commits: commits.slice(0, PAGE).map((c) => info(c, local, false)), more: commits.length > PAGE };
+    return { commits: commits.slice(0, page).map((c) => info(c, local, false)), more: commits.length > page };
   }
 
   /** Commit `rev` (a SHA, a tag, `HEAD~3`…), and where it is in HEAD's first-parent history, if it's there. */

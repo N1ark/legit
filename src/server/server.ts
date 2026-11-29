@@ -489,6 +489,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       return;
     }
     if (path === '/api/state') return send(res, 200, await repo.state());
+    if (path === '/api/commits') return send(res, 200, await repo.commitList());
     if (path === '/api/backups') return send(res, 200, await repo.backups());
     if (path === '/api/discarded') return send(res, 200, await discarded(repo.git));
     if (path === '/api/branches') return send(res, 200, await repo.branches());
@@ -531,7 +532,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     if (path === '/api/editing') return send(res, 200, await summary(await editChanges(repo, query.get('whole') === '1')));
     if (path === '/api/locate') return send(res, 200, await repo.locate(query.get('rev') ?? ''));
     const older = /^\/api\/older\/([0-9a-f]{40,64})$/.exec(path);
-    if (older) return send(res, 200, await repo.older(older[1], query.get('pushed') === '1'));
+    if (older) return send(res, 200, await repo.older(older[1], query.get('pushed') === '1', Number(query.get('n') ?? undefined)));
     const merged = /^\/api\/merged\/([0-9a-f]{40,64})$/.exec(path);
     if (merged) return send(res, 200, await repo.merged(merged[1]));
     const diff = DIFF.exec(path);

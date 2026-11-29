@@ -204,7 +204,7 @@
     // Once the change that took this view away is through (read during it, the list is still as it was).
     queueMicrotask(() => app.bySha.has(init.sha) && app.park(`commit:${init.sha}`, kept));
   });
-  const isHead = $derived(commit.sha === app.repo?.head);
+  const isHead = $derived(commit.sha === app.head);
 
   async function copySha() {
     await app.copy(commit.sha, shortSha(commit));

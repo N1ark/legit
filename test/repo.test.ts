@@ -367,6 +367,8 @@ test('refuses to rewrite past a merge and keeps the merge intact', async () => {
   assert.deepEqual(st.commits.map((x) => [x.subject, x.editable]), [
     ['after merge', true], ["Merge branch 'side'", false], ['main', false], ['base', false],
   ]);
+  // The list the page shows before the rest of the state is in: the same.
+  assert.deepEqual(await repo.commitList(), { head: st.head, commits: st.commits, blocked: null });
   await assert.rejects(repo.edit({ sha: git('rev-parse', 'HEAD~2'), subject: 'x', body: '', author: { name: 'a', email: 'b' }, coauthors: [] }), /not editable/);
   await repo.edit({ sha: c, subject: 'After', body: '', author: { name: 'Ann', email: 'ann@x.org' }, coauthors: [] });
   assert.equal(git('rev-list', '--merges', '--count', 'HEAD'), '1');
@@ -400,6 +402,11 @@ test('older history loads in pages; a merge lists the commits it brought in', as
   assert.equal(p2.commits.at(-1)!.subject, 'base');
   assert.ok(p2.commits.every((c) => !c.editable));
   assert.deepEqual(await repo.older(p2.commits.at(-1)!.sha), { commits: [], more: false });
+  // Going to a commit far down asks for all of what's above it at once.
+  const some = await repo.older(st.commits.at(-1)!.sha, false, 5);
+  assert.deepEqual(some.commits.map((c) => c.sha), p1.commits.slice(0, 5).map((c) => c.sha));
+  assert.ok(some.more);
+  assert.deepEqual(await repo.older(st.commits.at(-1)!.sha, false, 1000), { commits: [...p1.commits, ...p2.commits], more: false });
 
   const merge = st.commits[1];
   assert.ok(merge.merge);
