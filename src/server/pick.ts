@@ -44,8 +44,12 @@ async function picks(git: Git, shas: unknown, onto: string, where: string): Prom
   if (!Array.isArray(shas) || !shas.length || !shas.every((s) => typeof s === 'string' && /^[0-9a-f]{4,64}$/.test(s))) {
     throw new GitError('Pick some commits first.');
   }
+  // A full SHA of a commit is itself: those are looked up in one read, rather than a process each.
+  const known = await git.readObjects(shas.filter((s: string) => s.length === git.emptyTree.length));
   const full = await Promise.all(
-    shas.map((s: string) => git.text(['rev-parse', '-q', '--verify', `${s}^{commit}`], { allowFail: true })),
+    shas.map((s: string) =>
+      known.get(s)?.type === 'commit' ? s : git.text(['rev-parse', '-q', '--verify', `${s}^{commit}`], { allowFail: true }),
+    ),
   );
   if (full.some((s) => !s)) throw new GitError("Some of those commits don't exist (any more); refresh. Nothing was changed.");
   const want = new Set(full);
