@@ -87,7 +87,8 @@ export const postRoutes: Record<string, PostRoute> = {
   ...suggestionsPost,
 };
 
-if (MOCK) console.log('legit: GitHub calls go to the mock (LEGIT_GITHUB_MOCK)');
+// On stderr: the app reads the server's first line on stdout as its URL.
+if (MOCK) console.error('legit: GitHub calls go to the mock (LEGIT_GITHUB_MOCK)');
 
 /** The mock answers about the repo's branches as they are now. */
 async function mockTips(repo: Repo) {
