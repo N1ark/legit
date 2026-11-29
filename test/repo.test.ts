@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, beforeEach, test } from 'node:test';
+import { fromUtf8, toUtf8 } from '../src/server/git.ts';
 import { Repo } from '../src/server/repo.ts';
 import { abortOp } from '../src/server/sync.ts';
 import { autostash, restoreAutostash } from '../src/server/carry.ts';
@@ -440,6 +441,33 @@ test("generated files: built-in patterns, linguist-generated as of the commit, t
   const hidden = await generatedPaths(repo.git, sha2, paths, ['docs/*.html']);
   assert.deepEqual([...hidden].sort(), ['app.min.js', 'docs/index.html', 'gen/api.ts', 'package-lock.json', 'sub/Cargo.lock']);
   void sha;
+});
+
+test('generated files: many paths are looked up in an index of the commit’s .gitattributes, with the same answers', async () => {
+  const { generatedPaths, indexedAttr } = await import('../src/server/generated.ts');
+  commit('before', { '.gitattributes': '* -linguist-generated\n' });
+  execFileSync('mkdir', ['-p', join(dir, 'a/b'), join(dir, 'c'), join(dir, 'ünï')]);
+  write('.gitattributes', '[attr]gen linguist-generated\n*.out gen\nc/** linguist-generated\n');
+  write('a/.gitattributes', '*.txt linguist-generated\n');
+  write('a/b/.gitattributes', 'keep.txt -linguist-generated\n');
+  write('ünï/.gitattributes', '* linguist-generated=true\n');
+  const files = { 'x.out': 'x\n', 'y.txt': 'y\n', 'a/y.txt': 'y\n', 'a/b/keep.txt': 'k\n', 'a/b/z.txt': 'z\n', 'c/d.rs': 'd\n', 'ünï/é.rs': 'e\n', 'src.ts': 's\n' };
+  const sha = commit('attrs', files);
+  // Neither what's on disk now, nor attr.tree, is the commit's.
+  write('a/.gitattributes', '*.rs linguist-generated\n');
+  git('config', 'attr.tree', 'HEAD~1');
+  execFileSync('mkdir', ['-p', join(dir, '.git/info')]);
+  write('.git/info/attributes', 'src.ts linguist-generated\n');
+  const repo = await Repo.open(dir);
+  const paths = Object.keys(files).map(fromUtf8);
+  const input = Buffer.from(paths.map((p) => p + '\0').join(''), 'latin1');
+  const direct = await repo.git.run(['check-attr', '-z', '--stdin', `--source=${sha}`, 'linguist-generated'], { input });
+  const indexed = await indexedAttr(repo.git, sha, input, 'linguist-generated');
+  assert.equal(indexed?.out.toString('latin1'), direct.out.toString('latin1'));
+  const few = await generatedPaths(repo.git, sha, paths, [], Infinity);
+  const many = await generatedPaths(repo.git, sha, paths, [], 0);
+  assert.deepEqual([...many].sort(), [...few].sort());
+  assert.deepEqual([...many].map(toUtf8).sort(), ['a/b/z.txt', 'a/y.txt', 'c/d.rs', 'src.ts', 'x.out', 'ünï/é.rs']);
 });
 
 test('push: publish, fast-forward, and force push only with consent and never over unseen work', async () => {

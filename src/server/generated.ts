@@ -2,8 +2,11 @@
 // built-in patterns, `linguist-generated` in .gitattributes (as of that commit), and
 // the user's own patterns (from the settings).
 
-import { matchesGlob } from 'node:path';
-import type { Git } from './git.ts';
+import { randomBytes } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, matchesGlob } from 'node:path';
+import type { Git, RunResult } from './git.ts';
 
 /** Patterns without a slash match the file name at any depth. */
 export const DEFAULT_HIDDEN = [
@@ -40,16 +43,55 @@ export function globMatcher(glob: string): (path: string) => boolean {
   };
 }
 
+/**
+ * Past this many paths, `check-attr --source` can take seconds: it finds each folder's .gitattributes by
+ * walking the commit's tree from its root again, reading a folder of thousands of entries each time (3s
+ * for opam-repository's 12k changed packages). An index holding only the commit's .gitattributes files
+ * gives the same answers (from the same files) in a time that grows with the tree instead, 0.15s there,
+ * but a little more than `--source` in a deep, narrow tree (rust's): both are asked, the first answer taken.
+ */
+export const MANY_PATHS = 1000;
+
+const ATTR = ['check-attr', '-z', '--stdin'];
+
+/** check-attr's `linguist-generated` for each path, as of commit `sha` (null: the working tree). */
+async function linguistGenerated(git: Git, sha: string | null, paths: string[], many: number): Promise<RunResult> {
+  const input = Buffer.from(paths.map((p) => p + '\0').join(''), 'latin1');
+  const source = sha ? [`--source=${sha}`] : [];
+  if (!sha || paths.length < many) return git.run([...ATTR, ...source, 'linguist-generated'], { input, allowFail: true });
+  const stop = new AbortController();
+  const direct = git.run([...ATTR, ...source, 'linguist-generated'], { input, allowFail: true, signal: stop.signal });
+  const indexed = indexedAttr(git, sha, input, 'linguist-generated', stop.signal);
+  const first = await Promise.race([direct, indexed.then((r) => r ?? direct)]);
+  stop.abort();
+  return first;
+}
+
+/**
+ * `check-attr -z --stdin --source=<sha> <attr>` for the NUL-terminated paths of `input`, asked of an
+ * index of the commit's .gitattributes files alone (see `MANY_PATHS`); null when that couldn't be done.
+ */
+export async function indexedAttr(git: Git, sha: string, input: Buffer, attr: string, signal?: AbortSignal): Promise<RunResult | null> {
+  const tree = await git.run(['ls-tree', '-r', '-z', '--full-tree', sha], { allowFail: true, signal });
+  if (tree.code !== 0) return null;
+  // ls-tree's "<mode> <type> <oid>\t<path>" entries are what --index-info takes.
+  const attrs = tree.out.toString('latin1').split('\0').filter((e) => /[\t/]\.gitattributes$/.test(e));
+  const env = { GIT_INDEX_FILE: join(tmpdir(), `legit-index-${randomBytes(6).toString('hex')}`) };
+  try {
+    const entries = Buffer.from(attrs.map((e) => e + '\0').join(''), 'latin1');
+    if ((await git.run(['update-index', '-z', '--index-info'], { input: entries, env, allowFail: true, signal })).code !== 0) return null;
+    const r = await git.run([...ATTR, '--cached', attr], { input, env, allowFail: true, signal });
+    return r.code === 0 ? r : null;
+  } finally {
+    await rm(env.GIT_INDEX_FILE, { force: true });
+  }
+}
+
 /** `sha`: the commit whose .gitattributes apply; null for the working tree. `extra`: the user's patterns. */
-export async function generatedPaths(git: Git, sha: string | null, paths: string[], extra: string[] = []): Promise<Set<string>> {
+export async function generatedPaths(git: Git, sha: string | null, paths: string[], extra: string[] = [], many = MANY_PATHS): Promise<Set<string>> {
   const out = new Set<string>();
   if (!paths.length) return out;
-  const [attrs] = await Promise.all([
-    git.run(['check-attr', '-z', '--stdin', ...(sha ? [`--source=${sha}`] : []), 'linguist-generated'], {
-      input: Buffer.from(paths.map((p) => p + '\0').join(''), 'latin1'),
-      allowFail: true,
-    }),
-  ]);
+  const attrs = await linguistGenerated(git, sha, paths, many);
   const patterns = [...DEFAULT_HIDDEN, ...extra].map((g) => globMatcher(normalize(g)));
   for (const p of paths) {
     const name = Buffer.from(p, 'latin1').toString('utf8');

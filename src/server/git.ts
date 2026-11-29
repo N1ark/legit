@@ -39,6 +39,10 @@ export interface RunOpts {
   timeout?: number;
   /** Called with stderr as it arrives (for progress). */
   onErr?: (chunk: string) => void;
+  /** Called with stdout as it arrives (it's in `out` all the same). */
+  onOut?: (chunk: Buffer) => void;
+  /** Aborting kills git (or keeps it from starting): it then resolves, with code -1 and what it wrote so far. */
+  signal?: AbortSignal;
 }
 
 /** A failed git's error, saying plainly when another git holds a lock, or the folder it ran in is gone. */
@@ -78,6 +82,8 @@ export function run(cwd: string, args: string[], opts: RunOpts = {}): Promise<Ru
 
 function spawnGit(cwd: string, args: string[], opts: RunOpts): Promise<RunResult> {
   return new Promise((done, fail) => {
+    const { signal } = opts;
+    if (signal?.aborted) return done({ code: -1, out: Buffer.alloc(0), err: '' });
     // One that may time out gets a process group of its own, so its helpers (a remote helper, a hook), which
     // git leaves running when it's killed and which hold its output open, end with it.
     const group = !!opts.timeout && process.platform !== 'win32';
@@ -88,7 +94,10 @@ function spawnGit(cwd: string, args: string[], opts: RunOpts): Promise<RunResult
     });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
-    p.stdout.on('data', (d: Buffer) => out.push(d));
+    p.stdout.on('data', (d: Buffer) => {
+      out.push(d);
+      opts.onOut?.(d);
+    });
     p.stderr.on('data', (d: Buffer) => {
       err.push(d);
       opts.onErr?.(d.toString('utf8'));
@@ -103,12 +112,14 @@ function spawnGit(cwd: string, args: string[], opts: RunOpts): Promise<RunResult
       p.kill('SIGTERM');
     };
     const timer = opts.timeout ? setTimeout(kill, opts.timeout) : undefined;
+    signal?.addEventListener('abort', kill, { once: true });
     // Spawning in a folder that's gone fails as if git weren't installed.
     p.on('error', (e) => fail(existsSync(cwd) ? e : gitFailure(cwd, args, '', 'ENOENT')));
     p.on('close', (code) => {
       clearTimeout(timer);
-      const res = { code: code ?? -1, out: Buffer.concat(out), err: Buffer.concat(err).toString('utf8') };
-      if (res.code !== 0 && !opts.allowFail) {
+      signal?.removeEventListener('abort', kill);
+      const res = { code: signal?.aborted ? -1 : (code ?? -1), out: Buffer.concat(out), err: Buffer.concat(err).toString('utf8') };
+      if (res.code !== 0 && !opts.allowFail && !signal?.aborted) {
         fail(gitFailure(cwd, args, res.err, res.code));
       } else done(res);
     });
