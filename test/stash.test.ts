@@ -128,6 +128,28 @@ test("a stash's untracked file that the branch now tracks is refused", async () 
   assert.equal(read('new'), 'theirs\n');
 });
 
+test("the stash list names each stash's files, staged, unstaged and untracked, all read at once", async () => {
+  commit('base', { f: '1\n', g: '1\n', h: '1\n' });
+  write('f', '2\n');
+  git('stash', 'push', '-q');
+  write('g', '2\n');
+  git('add', 'g');
+  write('f', '3\n');
+  git('stash', 'push', '-q');
+  write('h', '2\n');
+  git('add', 'h');
+  write('h', '3\n');
+  write('é ü.txt', 'new\n');
+  mkdirSync(`${t.dir}/d`);
+  write('d/new', 'new\n');
+  git('stash', 'push', '-q', '-u');
+  write('other', 'new\n');
+  git('stash', 'push', '-q', '-u');
+  const repo = await Repo.open(t.dir);
+  const s = await stashes(repo.git);
+  assert.deepEqual(s.entries.map((e) => e.files), [['other'], ['h', 'd/new', 'é ü.txt'], ['f', 'g'], ['f']]);
+});
+
 test('drop keeps the stash under refs/legit/stashes, from where it can still be applied', async () => {
   commit('base', { f: '1\n' });
   write('f', 'first\n');
