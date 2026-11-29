@@ -3,14 +3,14 @@
 // Strings holding git object content are "byte strings" (latin1-decoded) so they
 // round-trip exactly; `toUtf8` / `fromUtf8` convert at the UI boundary.
 
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
+import { accessSync, constants, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { noteGit, notePart } from './profile.ts';
+import { noteGit, notePart, subcommand } from './profile.ts';
 
 export class GitError extends Error {
   /** Lets the UI offer a way out, e.g. 'not-integrated' for a force push it can retry. */
@@ -49,6 +49,64 @@ export function gitFailure(cwd: string, args: string[], err: string, code: numbe
   return new GitError(`git ${args[0]} failed: ${err.trim() || `exit ${code}`}`);
 }
 
+/** Subcommands that may run the user's hooks (or reach the network): always the `git` a terminal would run. */
+const VIA_PATH = new Set([
+  'am', 'branch', 'checkout', 'cherry-pick', 'clone', 'commit', 'fetch', 'gc', 'ls-remote', 'maintenance', 'merge', 'pull',
+  'push', 'rebase', 'remote', 'reset', 'restore', 'revert', 'stash', 'submodule', 'switch', 'tag', 'update-ref', 'worktree',
+]);
+
+/**
+ * The git run for everything else. On macOS the `git` on the PATH is often /usr/bin/git, a stub that asks
+ * xcrun where the developer tools are on every run (8 ms a process, more than most reads take), so the git
+ * it finds is run directly. The stub also gives git's environment compiler settings (SDKROOT, CPATH…),
+ * which only what a hook runs could notice: hence `VIA_PATH`.
+ */
+let direct = 'git';
+let locating = false;
+
+function gitFor(args: string[]): string {
+  if (!locating) {
+    locating = true;
+    locateGit();
+  }
+  return direct === 'git' || VIA_PATH.has(subcommand(args)) ? 'git' : direct;
+}
+
+function locateGit() {
+  if (process.platform !== 'darwin') return;
+  const onPath = (process.env.PATH ?? '')
+    .split(delimiter)
+    .filter(Boolean)
+    .map((d) => join(d, 'git'))
+    .find((f) => {
+      try {
+        accessSync(f, constants.X_OK);
+        return statSync(f).isFile();
+      } catch {
+        return false;
+      }
+    });
+  if (onPath !== '/usr/bin/git') return;
+  execFile(onPath, ['--exec-path'], { timeout: 10_000 }, (e, out) => {
+    try {
+      if (e) return;
+      const git = realpathSync(join(out.trim(), 'git'));
+      accessSync(git, constants.X_OK);
+      direct = git;
+    } catch {
+      // Not there: the stub it is.
+    }
+  });
+}
+
+/** `bin` isn't there anymore (the developer tools updated, say): back to the PATH's. */
+function gitGone(bin: string, e: NodeJS.ErrnoException): boolean {
+  if (bin === 'git' || e.code !== 'ENOENT' || direct !== bin || existsSync(bin)) return false;
+  direct = 'git';
+  locating = false;
+  return true;
+}
+
 /** Git processes at once (one with a `timeout` aside: it may wait on the network or a hook); past it, they queue. */
 export const MAX_RUNNING = Math.max(2, Math.min(8, availableParallelism()));
 let running = 0;
@@ -81,7 +139,8 @@ function spawnGit(cwd: string, args: string[], opts: RunOpts): Promise<RunResult
     // One that may time out gets a process group of its own, so its helpers (a remote helper, a hook), which
     // git leaves running when it's killed and which hold its output open, end with it.
     const group = !!opts.timeout && process.platform !== 'win32';
-    const p = spawn('git', args, {
+    const bin = gitFor(args);
+    const p = spawn(bin, args, {
       cwd,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...opts.env },
       detached: group,
@@ -104,9 +163,16 @@ function spawnGit(cwd: string, args: string[], opts: RunOpts): Promise<RunResult
     };
     const timer = opts.timeout ? setTimeout(kill, opts.timeout) : undefined;
     // Spawning in a folder that's gone fails as if git weren't installed.
-    p.on('error', (e) => fail(existsSync(cwd) ? e : gitFailure(cwd, args, '', 'ENOENT')));
+    let failed = false;
+    p.on('error', (e) => {
+      failed = true;
+      clearTimeout(timer);
+      if (gitGone(bin, e)) spawnGit(cwd, args, opts).then(done, fail);
+      else fail(existsSync(cwd) ? e : gitFailure(cwd, args, '', 'ENOENT'));
+    });
     p.on('close', (code) => {
       clearTimeout(timer);
+      if (failed) return;
       const res = { code: code ?? -1, out: Buffer.concat(out), err: Buffer.concat(err).toString('utf8') };
       if (res.code !== 0 && !opts.allowFail) {
         fail(gitFailure(cwd, args, res.err, res.code));
@@ -553,7 +619,9 @@ class ObjectReader {
   }
 
   private start() {
-    const p = spawn('git', ['cat-file', '--batch'], { cwd: this.cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+    const args = ['cat-file', '--batch'];
+    const bin = gitFor(args);
+    const p = spawn(bin, args, { cwd: this.cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
     this.proc = p;
     this.chunks = [];
     this.length = 0;
@@ -566,6 +634,12 @@ class ObjectReader {
       if (this.proc !== p) return;
       this.proc = null;
       clearTimeout(this.idle);
+      // It never started, so nothing was read: ask again.
+      if (e && gitGone(bin, e) && this.waiting.length) {
+        const again = this.start();
+        again.stdin!.write(this.waiting.map((w) => w.names.join('\n') + '\n').join(''));
+        return;
+      }
       const err = new GitError(`git cat-file failed: ${this.err.trim() || e?.message || 'it exited'}`);
       for (const w of this.waiting.splice(0)) w.fail(err);
     };
@@ -636,7 +710,7 @@ export class Merger {
   private cwd: string;
   private proc: ReturnType<typeof spawn> | null = null;
   private buf = '';
-  private waiting: { done: (r: PickResult) => void; fail: (e: Error) => void }[] = [];
+  private waiting: { line: string; done: (r: PickResult) => void; fail: (e: Error) => void }[] = [];
   private err = '';
 
   constructor(cwd: string) {
@@ -644,7 +718,9 @@ export class Merger {
   }
 
   private start() {
-    const p = spawn('git', ['merge-tree', '--write-tree', '--stdin', '--name-only', '--no-messages'], { cwd: this.cwd });
+    const args = ['merge-tree', '--write-tree', '--stdin', '--name-only', '--no-messages'];
+    const bin = gitFor(args);
+    const p = spawn(bin, args, { cwd: this.cwd });
     p.stdout!.setEncoding('latin1');
     p.stdout!.on('data', (d: string) => {
       this.buf += d;
@@ -652,12 +728,19 @@ export class Merger {
     });
     p.stderr!.on('data', (d: Buffer) => (this.err += d.toString('utf8')));
     p.stdin!.on('error', () => {});
-    const die = () => {
-      for (const w of this.waiting.splice(0)) w.fail(new GitError(`git merge-tree failed: ${this.err.trim()}`));
+    const die = (e?: Error) => {
+      if (this.proc !== p) return;
       this.proc = null;
+      // It never started, so nothing was merged: ask again.
+      if (e && gitGone(bin, e) && this.waiting.length) {
+        this.start();
+        this.proc!.stdin!.write(this.waiting.map((w) => w.line).join(''));
+        return;
+      }
+      for (const w of this.waiting.splice(0)) w.fail(new GitError(`git merge-tree failed: ${this.err.trim()}`));
     };
     p.on('error', die);
-    p.on('close', die);
+    p.on('close', () => die());
     this.proc = p;
   }
 
@@ -681,8 +764,9 @@ export class Merger {
     if (!this.proc) this.start();
     const start = performance.now();
     return new Promise<PickResult>((done, fail) => {
-      this.waiting.push({ done, fail });
-      this.proc!.stdin!.write(`${base} -- ${onto} ${pick}\n`);
+      const line = `${base} -- ${onto} ${pick}\n`;
+      this.waiting.push({ line, done, fail });
+      this.proc!.stdin!.write(line);
     }).finally(() => notePart('git merge-tree --stdin', performance.now() - start));
   }
 
