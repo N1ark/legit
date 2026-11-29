@@ -9,7 +9,7 @@ import type { CommitDiff, DiffLine, DiffSummary, FileDiff, FileLines, HunkData, 
 import { imageType } from '../shared/files.ts';
 import { pairedRows } from '../shared/side-by-side.ts';
 import { whitespacePairs } from '../shared/whitespace.ts';
-import { type Git, GitError, toUtf8 } from './git.ts';
+import { type Git, GitError, MAX_RUNNING, toUtf8 } from './git.ts';
 
 const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const TEXT_MODES = new Set(['100644', '100755', '000000']);
@@ -24,8 +24,82 @@ export const RENAME_ARGS = DIFF_ARGS.map((a) => (a === '--no-renames' ? '-M' : a
 /** Diff of a commit against its first parent. All strings are byte strings. */
 export async function commitDiff(git: Git, sha: string): Promise<CommitDiff> {
   const c = await git.commit(sha);
-  const { out } = await git.run(['diff-tree', ...RENAME_ARGS, c.parents[0] ?? git.emptyTree, sha]);
-  return parseDiff(out.toString('latin1'), sha);
+  return parseDiff((await diffTree(git, [c.parents[0] ?? git.emptyTree, sha])).toString('latin1'), sha);
+}
+
+/**
+ * Past this many files, a diff's patches are made by several git processes at once, `PER_PROCESS` files
+ * or more each (up to `MAX_RUNNING` of them): one makes them one file after another, which for a commit
+ * changing thousands of files is seconds of git (rust's 2a66355, 16k files: 1.6s, against 0.3s so).
+ * Below it, starting them takes about what they save.
+ */
+export const PARALLEL_FILES = 1000;
+const PER_PROCESS = 100;
+/** `git diff-pairs` (git 2.50) failed here once: diffs are made whole from then on. */
+let noPairs = false;
+
+/**
+ * `git <pre> diff-tree <args> <rest>`'s output (by default `args` is `RENAME_ARGS`, and `--patch-with-raw -z`
+ * either way). Its raw records come first, all of them before any patch: when they're past `parallel`,
+ * that git is stopped, and `git diff-pairs` makes the same records' patches (the same bytes) in a few
+ * processes at once, each for a run of them, which are put back together in order.
+ */
+export async function diffTree(git: Git, rest: string[], args = RENAME_ARGS, pre: string[] = [], parallel = PARALLEL_FILES, per = PER_PROCESS): Promise<Buffer> {
+  const stop = new AbortController();
+  const raw = new RawRecords();
+  const whole = await git.run([...pre, 'diff-tree', ...args, ...rest], {
+    ...(noPairs ? {} : { onOut: (d: Buffer) => raw.end < 0 && raw.feed(d) && raw.starts.length >= parallel && stop.abort() }),
+    signal: stop.signal,
+  });
+  if (!stop.signal.aborted) return whole.out;
+  const { starts, end } = raw;
+  const n = Math.min(MAX_RUNNING, Math.ceil(starts.length / per));
+  const runs = Array.from({ length: n }, (_, k) => {
+    const from = starts[Math.floor((k * starts.length) / n)];
+    const to = k + 1 < n ? starts[Math.floor(((k + 1) * starts.length) / n)] : end;
+    return whole.out.subarray(from, to);
+  });
+  const pairArgs = args.filter((a) => a !== '-r' && a !== '-M' && a !== '--no-renames' && a !== '--patch-with-raw');
+  const patches = await Promise.all(runs.map((input) => git.run(['diff-pairs', ...pairArgs, '-p'], { input, allowFail: true })));
+  if (patches.every((p) => p.code === 0)) return Buffer.concat([whole.out.subarray(0, end), Buffer.from([0]), ...patches.map((p) => p.out)]);
+  noPairs = true;
+  return (await git.run([...pre, 'diff-tree', ...args, ...rest])).out;
+}
+
+/** Finds where `--raw -z` output's records start, and where they end, as it comes. */
+class RawRecords {
+  /** Offset of each record's ":". */
+  starts: number[] = [];
+  /** Offset just past the last record, once it's known to be the last; -1 until then. */
+  end = -1;
+  private at = 0;
+  /** NULs to the end of the current record (its metadata's, then its paths': 2 or 3), 0 between records. */
+  private nuls = 0;
+  /** Spaces seen in the current record's metadata: its status letter follows the fourth. */
+  private spaces = 0;
+
+  /** Take the next chunk; true once the end is known. */
+  feed(d: Buffer): boolean {
+    for (let k = 0; k < d.length; k++, this.at++) {
+      const c = d[k];
+      if (this.nuls === 0) {
+        if (c !== 0x3a) {
+          this.end = this.at;
+          return true;
+        }
+        this.starts.push(this.at);
+        this.nuls = 2;
+        this.spaces = 0;
+      } else if (c === 0) this.nuls--;
+      else if (c === 0x20 && this.nuls === 2 && this.spaces < 5) this.spaces++;
+      // A rename or copy names two paths.
+      else if (this.spaces === 4 && this.nuls === 2 && (c === 0x52 || c === 0x43)) {
+        this.nuls = 3;
+        this.spaces = 5;
+      } else if (this.spaces === 4) this.spaces = 5;
+    }
+    return false;
+  }
 }
 
 /**
