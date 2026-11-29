@@ -199,23 +199,53 @@ interface Step {
   trash: boolean;
 }
 
-/** Apply the steps in order; on failure, say what was done and where it's saved. */
+/** Files read or written at once. */
+const AT_ONCE = 16;
+
+/** `fn` on each of `items`, `width` at a time; the first failure stops those not started yet, and is thrown once the others running are done. */
+async function eachAtOnce<T>(items: T[], width: number, fn: (x: T) => Promise<void>) {
+  let next = 0;
+  let failure: { e: unknown } | null = null;
+  const worker = async () => {
+    while (!failure && next < items.length) {
+      const x = items[next++];
+      try {
+        await fn(x);
+      } catch (e) {
+        failure ??= { e };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(width, items.length) }, worker));
+  if (failure) throw (failure as { e: unknown }).e;
+}
+
+/**
+ * Apply the steps, each file compared right before it's written; on failure, say what was done
+ * and where it's saved. Files going to the Trash go first, one by one; then files written over
+ * where they are (no folder made or removed, so they can't get in each other's way), many at once;
+ * then the rest (files made or removed), one by one, in order.
+ */
 async function apply(git: Git, steps: Step[], ref: string | null, verb: string) {
   let done = 0;
-  try {
-    for (const s of steps) {
-      const name = toUtf8(s.path);
-      if (!same(await readDisk(abs(git, s.path)), s.expect)) {
-        throw new GitError(`${name} changed in the meantime, so it was left as it is.`);
-      }
-      if (s.trash) {
-        await trashing.trash(toUtf8(abs(git, s.path).toString('latin1'))).catch((e) => {
-          throw new GitError(`Couldn't move ${name} to the Trash (${e.message}), so it was left as it is.`);
-        });
-      }
-      await put(git, s.path, s.write);
-      done++;
+  const step = async (s: Step) => {
+    const name = toUtf8(s.path);
+    if (!same(await readDisk(abs(git, s.path)), s.expect)) {
+      throw new GitError(`${name} changed in the meantime, so it was left as it is.`);
     }
+    if (s.trash) {
+      await trashing.trash(toUtf8(abs(git, s.path).toString('latin1'))).catch((e) => {
+        throw new GitError(`Couldn't move ${name} to the Trash (${e.message}), so it was left as it is.`);
+      });
+    }
+    await put(git, s.path, s.write);
+    done++;
+  };
+  const inPlace = (s: Step) => !s.trash && s.write !== null && (s.expect.kind === 'file' || s.expect.kind === 'link');
+  try {
+    for (const s of steps.filter((s) => s.trash)) await step(s);
+    await eachAtOnce(steps.filter(inPlace), AT_ONCE, step);
+    for (const s of steps.filter((s) => !s.trash && !inPlace(s))) await step(s);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     const progress = done ? `${done} of ${plural(steps.length, 'file')} were ${verb} before that.` : `Nothing was ${verb}.`;
@@ -229,6 +259,27 @@ async function apply(git: Git, steps: Step[], ref: string | null, verb: string) 
  * filters (line endings, LFS), without touching the index or the working tree.
  */
 async function smudge(git: Git, records: string[], paths: string[]): Promise<Map<string, Entry>> {
+  // Many files: checked out by a few gits at once, each of its share.
+  const share = Math.ceil(records.length / SMUDGERS);
+  if (records.length < 2 * SMUDGE_SHARE) return smudgeSome(git, records, paths);
+  const named = new Set(paths);
+  const parts = await Promise.all(
+    Array.from({ length: SMUDGERS }, (_, k) => {
+      const some = records.slice(k * share, (k + 1) * share);
+      return smudgeSome(git, some, some.map((r) => r.slice(r.indexOf('\t') + 1)).filter((p) => named.has(p)));
+    }),
+  );
+  const out = new Map<string, Entry>();
+  for (const part of parts) for (const [p, e] of part) out.set(p, e);
+  for (const p of paths) if (!out.has(p)) throw new GitError(`Couldn't check out ${toUtf8(p)}; nothing was discarded.`);
+  return out;
+}
+
+/** Gits checking out files at once, when there are more than twice this many files each. */
+const SMUDGERS = 4;
+const SMUDGE_SHARE = 500;
+
+async function smudgeSome(git: Git, records: string[], paths: string[]): Promise<Map<string, Entry>> {
   const out = new Map<string, Entry>();
   const modes = new Map(records.map((r) => [r.slice(r.indexOf('\t') + 1), r.slice(0, r.indexOf(' '))]));
   const index = join(tmpdir(), `legit-index-${randomBytes(6).toString('hex')}`);
@@ -334,11 +385,13 @@ export function discard(repo: Repo, req: StageRequest): Promise<DiscardResult> {
     // Read the files first, then check them against what was shown: what gets saved is then
     // what was shown, and it's compared again right before each write.
     const before = new Map<string, Disk>();
-    for (const pathU of Object.keys(req.selection)) {
+    const shown = new Set(snap.files.map((f) => f.path));
+    const asked = Object.keys(req.selection).map((pathU) => {
       const path = fromUtf8(pathU);
-      if (!snap.files.some((f) => f.path === path)) throw new GitError(`${pathU} changed since it was shown; nothing was discarded.`);
-      before.set(path, await readDisk(abs(git, path)));
-    }
+      if (!shown.has(path)) throw new GitError(`${pathU} changed since it was shown; nothing was discarded.`);
+      return path;
+    });
+    await eachAtOnce(asked, AT_ONCE, async (path) => void before.set(path, await readDisk(abs(git, path))));
     const { whole, partial } = await repo.resolve(req, (await workDiff(git, '')).diff);
     const files = [...whole, ...partial.map(({ f }) => f)];
     if (!files.length) throw new GitError('Select some changes to discard first.');
@@ -544,10 +597,17 @@ export function restoreDiscarded(repo: Repo, req: RestoreDiscardedRequest): Prom
 async function indexEntries(git: Git, paths: string[]): Promise<Map<string, IndexEntry>> {
   const out = new Map<string, IndexEntry>(paths.map((p) => [p, null]));
   const recs: string[] = [];
-  for (let i = 0; i < paths.length; i += 500) {
-    const chunk = paths.slice(i, i + 500).map((p) => Buffer.from(p, 'latin1').toString('utf8'));
-    const r = await git.run(['--literal-pathspecs', 'ls-files', '-s', '-z', '--', ...chunk]);
-    recs.push(...r.out.toString('latin1').split('\0').filter(Boolean));
+  const lines = (r: { out: Buffer }) => r.out.toString('latin1').split('\0').filter(Boolean);
+  if (paths.length > 500) {
+    // Many: the whole index once (a pass over it, as each named run is), keeping what the paths would have named.
+    const named = (p: string) => {
+      for (let at = p.length; at > 0; at = p.lastIndexOf('/', at - 1)) if (out.has(p.slice(0, at))) return true;
+      return false;
+    };
+    recs.push(...lines(await git.run(['ls-files', '-s', '-z'])).filter((rec) => named(rec.slice(rec.indexOf('\t') + 1))));
+  } else if (paths.length) {
+    const r = await git.run(['--literal-pathspecs', 'ls-files', '-s', '-z', '--', ...paths.map((p) => Buffer.from(p, 'latin1').toString('utf8'))]);
+    recs.push(...lines(r));
   }
   for (const rec of recs) {
     const tab = rec.indexOf('\t');

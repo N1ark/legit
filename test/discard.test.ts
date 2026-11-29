@@ -125,6 +125,36 @@ test('discard whole files, untracked files, and restore them all', async () => {
   await assert.rejects(restoreDiscarded(repo, { ref: 'refs/legit/backups/main/1-edit' }), /Not a legit discard/);
 });
 
+test('discarding thousands of files (staged, unstaged, deleted, untracked, through filters) puts back every one', async () => {
+  git('config', 'core.autocrlf', 'true');
+  const n = 1200;
+  const files: Record<string, string> = {};
+  for (let i = 0; i < n; i++) files[`d${i % 30}/f${i}.txt`] = `line ${i}\r\nsame\r\n`;
+  for (let i = 0; i < 30; i++) mkdirSync(join(dir, `d${i}`));
+  commit('base', files);
+  for (let i = 0; i < n; i++) write(`d${i % 30}/f${i}.txt`, `changed ${i}\r\nsame\r\n`);
+  git('add', 'd0');
+  for (let i = 0; i < n; i += 100) rmSync(join(dir, `d${i % 30}/f${i}.txt`));
+  mkdirSync(join(dir, 'new'));
+  for (let i = 0; i < 50; i++) write(`new/n${i}`, `${i}\n`);
+  const repo = await Repo.open(dir);
+  const changes = await repo.work();
+  assert.equal(changes.files.length, n + 50);
+  const r = await discard(repo, { key: changes.sha, selection: Object.fromEntries(changes.files.map((f) => [f.path, 'all'])) });
+  assert.equal(r.files, n + 50);
+  for (let i = 0; i < n; i++) assert.equal(read(`d${i % 30}/f${i}.txt`), `line ${i}\r\nsame\r\n`);
+  assert.equal(existsSync(join(dir, 'new')), false);
+  assert.equal(git('status', '--porcelain'), '');
+  // All of it saved first, what was staged included.
+  assert.equal(git('show', `${r.ref}:d1/f1.txt`), 'changed 1\r\nsame');
+  assert.equal(git('show', `${r.ref}:new/n7`), '7');
+  assert.equal(git('show', `${r.ref}^3:d0/f30.txt`), 'changed 30\nsame');
+  const back = await restoreDiscarded(repo, { ref: r.ref! });
+  assert.equal(back.restored, n + 50);
+  assert.equal(read('d1/f1.txt'), 'changed 1\r\nsame\r\n');
+  assert.equal(existsSync(join(dir, 'd0/f0.txt')), false);
+});
+
 test('binary files, modes and symlinks round-trip byte for byte', async () => {
   const bin = Buffer.from([0, 1, 2, 255, 254, 10, 0, 13]);
   commit('base', { 'b.bin': 'old\0bin', 'run.sh': '#!/bin/sh\n', t: 'target\n' });
