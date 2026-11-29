@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, test } from 'node:test';
+import { after, mock, test } from 'node:test';
 
 // Against the fake GitHub, on the demo repo (scripts/gh-demo.ts), counting the calls it answers.
 process.env.LEGIT_GITHUB_MOCK = '1';
@@ -94,6 +94,14 @@ test('the status brings the pull request of the branch asked about when the serv
   assert.equal((await get('status')).pr, undefined);
   await get('pr', { branch: 'feature/cache' });
   assert.equal((await get('status', { branch: 'feature/cache' })).pr, null);
+  // Once it's older than that, it still comes, marked stale, for the page to show until GitHub answers again.
+  mock.timers.enable({ apis: ['Date'], now: Date.now() + 60_000 });
+  try {
+    const status = await get('status', { branch: 'feature/parser' });
+    assert.deepEqual([status.pr, status.prStale], [pr, true]);
+  } finally {
+    mock.timers.reset();
+  }
 });
 
 test("checks aren't warmed for a head the branch's remote-tracking ref isn't at (the header shows another commit's)", async () => {

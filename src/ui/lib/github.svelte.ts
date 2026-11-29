@@ -149,7 +149,13 @@ class Github {
       if (status) {
         const s = await status;
         if (s.n === this.statusN && !sameData(s.status, this.status)) this.status = s.status;
-        if (s.branch === branch && !opts.fresh) pr = s.status.pr;
+        if (s.branch === branch && !opts.fresh && !s.status.prStale) pr = s.status.pr;
+        // What GitHub said a while ago, when nothing's shown yet (the page just loaded): shown until it answers
+        // again, and what follows it (checks, stack, threads) is asked for meanwhile, as it most likely still holds.
+        if (s.branch === branch && !opts.fresh && s.status.prStale && s.status.pr !== undefined && this.pr === undefined && gen === this.gen && this.ready) {
+          this.pr = s.status.pr;
+          this.refreshing = false;
+        }
       }
       if (!this.ready || !branch) {
         if (gen === this.gen) this.pr = null;
