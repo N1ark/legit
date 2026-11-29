@@ -46,34 +46,41 @@ interface Seg {
   c: string;
 }
 
-function flatten(stream: TokenStream, cls: string, out: { t: string; c: string }[]) {
-  if (typeof stream === 'string') {
-    out.push({ t: stream, c: cls });
-    return;
+/** The classes of a token inside one of classes `cls` (its own added to them), built once each. */
+const classNames = new Map<string, Map<string, string>>();
+function classOf(cls: string, tok: Token): string {
+  const key = tok.alias ? [tok.type, ...([] as string[]).concat(tok.alias)].join(' ') : tok.type;
+  let byKey = classNames.get(cls);
+  if (!byKey) classNames.set(cls, (byKey = new Map()));
+  let c = byKey.get(key);
+  if (c === undefined) {
+    c = [cls, ...key.split(' ').map((x) => `t-${x}`)].filter(Boolean).join(' ');
+    byKey.set(key, c);
   }
-  for (const tok of (Array.isArray(stream) ? stream : [stream]) as (string | Token)[]) {
-    if (typeof tok === 'string') {
-      out.push({ t: tok, c: cls });
-      continue;
-    }
-    const alias = tok.alias ? ([] as string[]).concat(tok.alias) : [];
-    const c = [cls, ...[tok.type, ...alias].map((x) => `t-${x}`)].filter(Boolean).join(' ');
-    flatten(tok.content, c, out);
-  }
+  return c;
 }
 
 /** Tokenize a block of lines into per-line runs. */
 function tokenizeLines(P: Prism, lines: string[], grammar: Grammar): Seg[][] {
-  const flat: { t: string; c: string }[] = [];
-  flatten(P.tokenize(lines.join('\n'), grammar), '', flat);
   const out: Seg[][] = [[]];
-  for (const s of flat) {
-    const parts = s.t.split('\n');
-    for (let k = 0; k < parts.length; k++) {
-      if (k > 0) out.push([]);
-      if (parts[k]) out[out.length - 1].push({ len: parts[k].length, c: s.c });
+  let line = out[0];
+  const emit = (t: string, c: string) => {
+    let from = 0;
+    for (let nl = t.indexOf('\n'); nl >= 0; nl = t.indexOf('\n', from)) {
+      if (nl > from) line.push({ len: nl - from, c });
+      out.push((line = []));
+      from = nl + 1;
     }
-  }
+    if (from < t.length) line.push({ len: t.length - from, c });
+  };
+  const walk = (stream: TokenStream, cls: string) => {
+    if (typeof stream === 'string') return emit(stream, cls);
+    for (const tok of (Array.isArray(stream) ? stream : [stream]) as (string | Token)[]) {
+      if (typeof tok === 'string') emit(tok, cls);
+      else walk(tok.content, classOf(cls, tok));
+    }
+  };
+  walk(P.tokenize(lines.join('\n'), grammar), '');
   return out;
 }
 
