@@ -16,9 +16,9 @@ interface Found {
 }
 
 /**
- * Searches a pattern remembers, the latest first: Prism goes back to search from before the last
- * one (a token found later took in earlier ones), and a pattern can be used inside tokens too
- * (markdown's bold in a link's text), searching their text meanwhile.
+ * Searches a pattern remembers, the latest (searched or given back) first: Prism goes back to
+ * search from before the last one (a token found later took in earlier ones), and a pattern can be
+ * used inside tokens too (markdown's bold in a link's text), searching their text meanwhile.
  */
 const REMEMBERED = 16;
 
@@ -35,7 +35,8 @@ class Remembering extends RegExp {
         if (from < f.from || (f.match && from > f.match.index) || f.input !== s) continue;
         // The same text, but maybe another copy of it: compared character by character just once.
         f.input = s;
-        if (k) found.unshift(...found.splice(k, 1));
+        for (; k > 0; k--) found[k] = found[k - 1];
+        found[0] = f;
         if (!f.match) return (this.lastIndex = 0), null;
         this.lastIndex = f.match.index + f.match[0].length;
         return copy(f.match, s); // Prism changes the matches it's given
@@ -47,18 +48,21 @@ class Remembering extends RegExp {
   }
 }
 
-const copy = (m: RegExpExecArray, input: string) => Object.assign([...m], { index: m.index, input, groups: m.groups }) as RegExpExecArray;
-
-type Grammar = Record<string, unknown>;
+function copy(m: RegExpExecArray, input: string): RegExpExecArray {
+  const c = m.slice() as RegExpExecArray;
+  c.index = m.index;
+  c.input = input;
+  c.groups = m.groups;
+  return c;
+}
 
 /** Make `grammar`'s greedy patterns, and those of the grammars inside it, remember their matches. */
-export function memoize(grammar: Grammar, seen = new Set<object>()) {
+export function memoize(grammar: object, seen = new Set<object>()) {
   if (!grammar || typeof grammar !== 'object' || seen.has(grammar)) return;
   seen.add(grammar);
-  for (const key of Object.keys(grammar)) {
-    const v = grammar[key];
-    if (key === 'rest') memoize(v as Grammar, seen);
-    for (const p of (Array.isArray(v) ? v : [v]) as { pattern?: unknown; greedy?: boolean; inside?: Grammar }[]) {
+  for (const [key, v] of Object.entries(grammar)) {
+    if (key === 'rest') memoize(v, seen);
+    for (const p of (Array.isArray(v) ? v : [v]) as { pattern?: unknown; greedy?: boolean; inside?: object }[]) {
       if (!p || typeof p !== 'object' || p instanceof RegExp) continue;
       if (p.greedy && p.pattern instanceof RegExp && !(p.pattern instanceof Remembering)) {
         const { source, flags } = p.pattern;
