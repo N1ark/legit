@@ -448,6 +448,11 @@ export class Repo {
       : sha.startsWith('q') ? this.squashDiff(sha)
       : sha.startsWith('r') ? this.rangeDiff(sha)
       : commitDiff(this.git, sha);
+    this.keepDiff(sha, diff);
+    return diff;
+  }
+
+  private keepDiff(sha: string, diff: Promise<CommitDiff>) {
     const entry = { diff, bytes: 0 };
     this.diffs.set(sha, entry);
     diff.then(
@@ -460,7 +465,18 @@ export class Repo {
       },
       () => this.diffs.get(sha) === entry && this.diffs.delete(sha),
     );
-    return diff;
+  }
+
+  /**
+   * A commit rewritten with its tree and its parent's kept (a new message, a commit below it
+   * reworded) has the same diff: the one worked out for the old SHA is the new one's too, so the
+   * view of it (opened at once after editing its message) needn't wait for git again.
+   */
+  private sameDiffs(pairs: [string, string][]) {
+    for (const [from, to] of pairs) {
+      const had = this.diffs.get(from);
+      if (had && !this.diffs.has(to)) this.keepDiff(to, had.diff.then((d) => ({ ...d, sha: to })));
+    }
   }
 
   /** Drop parsed diffs, least recently used first, down to `max` of them and about `budget` bytes, but never `keep`. */
@@ -610,6 +626,7 @@ export class Repo {
     let parent = base;
     let parentTree = await this.git.treeOf(base);
     const out: string[] = [];
+    const same: [string, string][] = [];
     const merger = this.git.merger();
     // Many commits are written as one pack.
     this.git.packNext();
@@ -638,6 +655,7 @@ export class Repo {
               extra: item.message ? c.extra.filter((h) => !h.startsWith('encoding ')) : c.extra,
               message: item.message ?? c.message,
             });
+        if (sha !== c.sha && tree === c.tree && parentTree === (await this.git.treeOf(c.parents[0] ?? null))) same.push([c.sha, sha]);
         out.push(sha);
         parent = sha;
         parentTree = tree;
@@ -653,6 +671,7 @@ export class Repo {
     await this.verify(base, tip, out);
     await this.moveHead(chain[0].sha, tip, label);
     await this.record({ label, before: chain[0].sha, after: tip });
+    this.sameDiffs(same);
     return out.reverse();
   }
 
