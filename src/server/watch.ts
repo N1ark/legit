@@ -37,6 +37,8 @@ export function watchTree(
     failed(e);
   };
   const folders = new Map<string, FSWatcher>();
+  // Declared before `stop`, which `fail` and a native watch (returned early, below) call before reaching its use further down.
+  let timer: NodeJS.Timeout | undefined;
   const stop = () => {
     stopped = true;
     clearTimeout(timer);
@@ -62,7 +64,6 @@ export function watchTree(
 
   // Names that appeared, went or moved, looked at together: a burst of files written is one look at each.
   let renamed = new Set<string>();
-  let timer: NodeJS.Timeout | undefined;
   const settle = async () => {
     timer = undefined;
     const names = [...renamed];
