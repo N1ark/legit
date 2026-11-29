@@ -193,9 +193,12 @@
     if (performance.now() - scrolledAt > 150) app.prefetch(sha);
   }
 
-  // Older history loads as the list nears its end, and again after each page if it still does.
+  // Older history loads as the list nears its end (a page early), and again after each page if it still does. Scrolled
+  // to its very end (its scroll bar dragged there), each page is as long as what's listed, so a long history comes in a few.
   function loadIfNearEnd(retry = false) {
-    if (list && list.scrollHeight - list.scrollTop - list.clientHeight < 3000) app.loadOlder(retry);
+    if (!list) return;
+    const left = list.scrollHeight - list.scrollTop - list.clientHeight;
+    if (left < 3000) app.loadOlder(retry, left < ROW ? Math.max(200, app.commits.length) : undefined);
   }
 
   $effect(() => {
