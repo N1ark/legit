@@ -5,9 +5,9 @@
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { accessSync, constants, existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
-import { availableParallelism } from 'node:os';
+import { accessSync, constants, existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { availableParallelism, tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { noteGit, notePart, subcommand } from './profile.ts';
@@ -240,6 +240,43 @@ function serializeCommit(c: Omit<RawCommit, 'sha'>): Buffer {
   return Buffer.from(s + '\n' + c.message, 'latin1');
 }
 
+/** How often legit's copy of the index is brought up to date at most, while it's in use (see `Git.status`). */
+const TEND_MS = 5000;
+const statStamp = (st: { ino: number; size: number; mtimeMs: number; ctimeMs: number }) => `${st.ino} ${st.size} ${st.mtimeMs} ${st.ctimeMs}`;
+
+/** Legit's copies of indexes, removed as it exits; those of a legit that couldn't (killed), by the next one. */
+const privateIndexes = new Set<string>();
+const PRIVATE_INDEX = /^legit-(\d+)-[0-9a-f]{12}\.index(?:\.new|\.lock)?$/;
+function privateIndexFile(): string {
+  if (!privateIndexes.size) {
+    process.on('exit', () => {
+      for (const f of privateIndexes) for (const g of [f, `${f}.new`, `${f}.lock`]) rmSync(g, { force: true });
+    });
+    void readdir(tmpdir()).then(
+      (names) => {
+        for (const name of names) {
+          const pid = Number(PRIVATE_INDEX.exec(name)?.[1]);
+          if (pid && pid !== process.pid && !alive(pid)) void rm(join(tmpdir(), name), { force: true }).catch(() => {});
+        }
+      },
+      () => {},
+    );
+  }
+  const file = join(tmpdir(), `legit-${process.pid}-${randomBytes(6).toString('hex')}.index`);
+  privateIndexes.add(file);
+  return file;
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: someone else's.
+    return (e as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
 const HEX = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** Parsed commits kept (a long history scrolled through would otherwise stay in memory); others are read again. */
 const MAX_COMMITS = 10_000;
@@ -304,6 +341,97 @@ export class Git {
   /** Run git and return trimmed utf8 stdout. */
   async text(args: string[], opts?: RunOpts): Promise<string> {
     return (await this.run(args, opts)).out.toString('utf8').trim();
+  }
+
+  private statusIndex: { file: string; stamp: string; copied: boolean; tended: number; tending: boolean } | null = null;
+  private indexTurn: Promise<unknown> = Promise.resolve();
+
+  /**
+   * `git status <args>` (untracked files `normal` or `no`), which never writes the repository's index
+   * (as with GIT_OPTIONAL_LOCKS=0), read from legit's own copy of it instead. The copy is taken
+   * again whenever the index changes, and kept up to date now and then, writing only itself:
+   * files' stat info refreshed and an untracked cache, which the index can't be given without
+   * taking its lock (in the user's way). On a big tree that's several times faster.
+   */
+  async status(args: string[], opts: RunOpts = {}): Promise<RunResult> {
+    const file = await this.privateIndex().catch(() => null);
+    if (file) {
+      const r = await this.run(['-c', 'core.untrackedCache=true', '-c', 'core.splitIndex=false', ...args], {
+        ...opts,
+        allowFail: true,
+        env: { ...opts.env, GIT_INDEX_FILE: file, GIT_OPTIONAL_LOCKS: '0' },
+      });
+      if (r.code === 0) {
+        this.tendIndex();
+        return r;
+      }
+      // Whatever it was, the index itself says.
+      this.statusIndex!.stamp = '';
+    }
+    return this.run(args, { ...opts, env: { ...opts.env, GIT_OPTIONAL_LOCKS: '0' } });
+  }
+
+  /** Turns at changing legit's copy of the index: copying it, tending it. */
+  private indexChange<T>(fn: () => Promise<T>): Promise<T> {
+    const p = this.indexTurn.then(fn);
+    this.indexTurn = p.catch(() => {});
+    return p;
+  }
+
+  /** Legit's copy of the index as it is now; null where there's none to copy (or one couldn't be taken). */
+  private async privateIndex(): Promise<string | null> {
+    if (process.env.GIT_INDEX_FILE) return null;
+    const real = join(this.gitDir, 'index');
+    const s = (this.statusIndex ??= { file: privateIndexFile(), stamp: '', copied: false, tended: 0, tending: false });
+    // Git reads a missing index as an empty one: the copy is checked to be there (the system clears old temp files).
+    const there = () => stat(s.file).then(() => true, () => false);
+    if (s.stamp && s.stamp === statStamp(await stat(real)) && (await there())) return s.file;
+    return this.indexChange(async () => {
+      const st = await stat(real);
+      const stamp = statStamp(st);
+      if (s.stamp === stamp && (await there())) return s.file;
+      s.stamp = '';
+      // A split index keeps most entries in another file, found next to it: a copy elsewhere would lose them.
+      for (const dir of new Set([this.gitDir, this.commonDir])) {
+        if ((await readdir(dir)).some((f) => f.startsWith('sharedindex.'))) return null;
+      }
+      const tmp = `${s.file}.new`;
+      await copyFile(real, tmp);
+      // Changed while copied: the next look copies it again.
+      if (statStamp(await stat(real)) !== stamp) return null;
+      // Git compares files by content rather than stat info when they changed as late as the index was written
+      // (see "racy git"), going by the index file's time: dated a second earlier, the copy compares a few more.
+      await utimes(tmp, st.atime, new Date(st.mtimeMs - 1000));
+      await rename(tmp, s.file);
+      s.stamp = stamp;
+      s.copied = true;
+      return s.file;
+    });
+  }
+
+  /**
+   * Bring legit's copy of the index up to date (once it's freshly copied, or every few seconds), in the
+   * background: a status that may write it, leaving submodules out (whose own indexes it would write).
+   */
+  private tendIndex() {
+    const s = this.statusIndex;
+    if (!s || s.tending || (!s.copied && Date.now() - s.tended < TEND_MS)) return;
+    s.tending = true;
+    setTimeout(() => {
+      void this.indexChange(async () => {
+        // Gone, it would be written as an empty index: copied again instead.
+        if (!s.stamp || !existsSync(s.file)) return void (s.stamp = '');
+        s.copied = false;
+        s.tended = Date.now();
+        await this.run(
+          ['-c', 'core.untrackedCache=true', '-c', 'core.splitIndex=false', 'status', '--porcelain=v2', '-z', '--untracked-files=normal', '--ignore-submodules=all'],
+          { allowFail: true, env: { GIT_INDEX_FILE: s.file, GIT_OPTIONAL_LOCKS: '1' } },
+        );
+      })
+        // The repository gone meanwhile, say: it is looked at again next time.
+        .catch(() => {})
+        .finally(() => (s.tending = false));
+    }, 200).unref();
   }
 
   /** Read many objects at once (through one long-lived `cat-file --batch`). Missing objects are absent from the result. */

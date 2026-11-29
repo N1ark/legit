@@ -26,10 +26,7 @@ const SETTLED_MS = 2000;
  * (unmerged in the index), null when status couldn't say.
  */
 export async function workCounts(git: Git): Promise<{ counts: { staged: number; unstaged: number; untracked: number }; unmerged: boolean | null }> {
-  const r = await git.run(['status', '--porcelain=v2', '-z', '--untracked-files=normal'], {
-    env: NO_LOCKS,
-    allowFail: true,
-  });
+  const r = await git.status(['status', '--porcelain=v2', '-z', '--untracked-files=normal'], { allowFail: true });
   const counts = { staged: 0, unstaged: 0, untracked: 0 };
   if (r.code !== 0) return { counts, unmerged: null };
   let unmerged = false;
