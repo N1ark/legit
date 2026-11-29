@@ -38,11 +38,16 @@ const PER_PROCESS = 100;
 /** `git diff-pairs` (git 2.50) failed here once: diffs are made whole from then on. */
 let noPairs = false;
 
+/** A path git writes in a patch's header as it is (no quoting): printable ASCII, without `"` or `\`. */
+const PLAIN = /^[\x20-\x21\x23-\x5b\x5d-\x7e]+$/;
+
 /**
  * `git <pre> diff-tree <args> <rest>`'s output (by default `args` is `RENAME_ARGS`, and `--patch-with-raw -z`
  * either way). Its raw records come first, all of them before any patch: when they're past `parallel`,
  * that git is stopped, and `git diff-pairs` makes the same records' patches (the same bytes) in a few
- * processes at once, each for a run of them, which are put back together in order.
+ * processes at once, each for a run of them. Files moved as they are (a folder moved, say) need no git:
+ * their patch is the header alone, which git still reads both sides to write (seconds, for 27k files).
+ * They're written here, as git does, and come first (records and patches both), the others in order.
  */
 export async function diffTree(git: Git, rest: string[], args = RENAME_ARGS, pre: string[] = [], parallel = PARALLEL_FILES, per = PER_PROCESS): Promise<Buffer> {
   const stop = new AbortController();
@@ -53,15 +58,25 @@ export async function diffTree(git: Git, rest: string[], args = RENAME_ARGS, pre
   });
   if (!stop.signal.aborted) return whole.out;
   const { starts, end } = raw;
-  const n = Math.min(MAX_RUNNING, Math.ceil(starts.length / per));
-  const runs = Array.from({ length: n }, (_, k) => {
-    const from = starts[Math.floor((k * starts.length) / n)];
-    const to = k + 1 < n ? starts[Math.floor(((k + 1) * starts.length) / n)] : end;
-    return whole.out.subarray(from, to);
+  const moved: Buffer[] = [];
+  const headers: string[] = [];
+  const others: Buffer[] = [];
+  starts.forEach((at, k) => {
+    const record = whole.out.subarray(at, starts[k + 1] ?? end);
+    const [meta, from, to] = record.toString('latin1').split('\0');
+    const [oldMode, newMode, oldSha, newSha, status] = meta.slice(1).split(' ');
+    if (status === 'R100' && oldSha === newSha && oldMode === newMode && (oldMode === '100644' || oldMode === '100755') && PLAIN.test(from) && PLAIN.test(to)) {
+      moved.push(record);
+      headers.push(`diff --git a/${from} b/${to}\nsimilarity index 100%\nrename from ${from}\nrename to ${to}\n`);
+    } else others.push(record);
   });
+  const n = Math.min(MAX_RUNNING, Math.ceil(others.length / per));
+  const runs = Array.from({ length: n }, (_, k) => Buffer.concat(others.slice(Math.floor((k * others.length) / n), Math.floor(((k + 1) * others.length) / n))));
   const pairArgs = args.filter((a) => a !== '-r' && a !== '-M' && a !== '--no-renames' && a !== '--patch-with-raw');
   const patches = await Promise.all(runs.map((input) => git.run(['diff-pairs', ...pairArgs, '-p'], { input, allowFail: true })));
-  if (patches.every((p) => p.code === 0)) return Buffer.concat([whole.out.subarray(0, end), Buffer.from([0]), ...patches.map((p) => p.out)]);
+  if (patches.every((p) => p.code === 0)) {
+    return Buffer.concat([...moved, ...others, Buffer.from([0]), Buffer.from(headers.join(''), 'latin1'), ...patches.map((p) => p.out)]);
+  }
   noPairs = true;
   return (await git.run([...pre, 'diff-tree', ...args, ...rest])).out;
 }

@@ -150,7 +150,7 @@ test('file contents are utf8 for display, ASCII lines or not', () => {
   assert.equal(hunk.types, '-+ ');
 });
 
-test("a big diff's patches, made by several git diff-pairs at once, are byte for byte diff-tree's", async () => {
+test("a big diff's patches, made by several git diff-pairs at once (or here, for files moved as they are), are diff-tree's", async () => {
   const d = mkdtempSync(join(tmpdir(), 'legit-pairs-'));
   after(() => rmSync(d, { recursive: true, force: true }));
   const g = (...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: d, env, encoding: 'latin1' }).trim();
@@ -162,6 +162,7 @@ test("a big diff's patches, made by several git diff-pairs at once, are byte for
   const files: Record<string, string> = {
     t: 'one\ntwo\n', bin: 'one\n', nl: 'one\ntwo\n', 'q "x"': 'a\nb\n', 'é\ttab': 'a\nb\n', gone: 'bye\n', mode: 'x\n',
     'moved/exact': 'same\ncontent\nhere\n', 'moved/edited': Array.from({ length: 20 }, (_, k) => `line ${k}\n`).join(''),
+    'moved/a b': 'spaced\n', 'moved/ü': 'not ascii\n', 'moved/q"': 'quoted\n', 'moved/x.sh': 'run\n', 'moved/link': 'x',
   };
   for (let k = 0; k < 30; k++) files[`many/f${k}`] = `${k}\n`.repeat(k + 1);
   execFileSync('mkdir', ['-p', join(d, 'moved'), join(d, 'many'), join(d, 'to')]);
@@ -174,13 +175,15 @@ test("a big diff's patches, made by several git diff-pairs at once, are byte for
   writeFileSync(join(d, 'nl'), 'one\ntwo\nthree');
   for (const f of ['q "x"', 'é\ttab']) writeFileSync(join(d, f), 'a\n2\n');
   rmSync(join(d, 'gone'));
-  g('mv', 'moved/exact', 'to/exact');
+  for (const f of ['exact', 'a b', 'ü', 'q"', 'x.sh']) g('mv', `moved/${f}`, `to/${f}`);
+  rmSync(join(d, 'moved/link'));
+  symlinkSync('x', join(d, 'to/link'));
   g('mv', 'moved/edited', 'to/edited');
   writeFileSync(join(d, 'to/edited'), files['moved/edited'] + 'one more\n');
   writeFileSync(join(d, 'empty'), '');
   for (let k = 0; k < 30; k += 2) writeFileSync(join(d, `many/f${k}`), `${k}\nchanged\n`);
   g('add', '-A');
-  g('update-index', '--chmod=+x', 'mode');
+  g('update-index', '--chmod=+x', 'mode', 'to/x.sh');
   g('update-index', '--add', '--cacheinfo', `160000,${g('rev-parse', 'HEAD')},sub`);
   g('commit', '-q', '-m', 'change');
   const repo = await Git.open(d);
@@ -190,14 +193,20 @@ test("a big diff's patches, made by several git diff-pairs at once, are byte for
   const [base, head] = [g('rev-parse', 'HEAD~1'), g('rev-parse', 'HEAD')];
   for (const [from, to] of [[base, head], [repo.emptyTree, head], [head, base]]) {
     const whole = (await diffTree(repo, [from, to], RENAME_ARGS, [], Infinity)).toString('latin1');
-    for (const s of ['Subproject commit', 'Binary files', 'mode 100755', ...(from === repo.emptyTree ? [] : ['rename from'])]) assert.ok(whole.includes(s), s);
+    const [x, y] = from === base ? ['moved', 'to'] : ['to', 'moved'];
+    const moves = from === repo.emptyTree ? [] : ['similarity index 100%', `rename to ${y}/exact`, `rename to ${y}/a b`, `rename to ${y}/\xc3\xbc`, `rename to "${y}/q\\""`, `rename to ${y}/x.sh`];
+    for (const s of ['Subproject commit', 'Binary files', 'mode 100755', ...moves]) assert.ok(whole.includes(s), s);
     assert.deepEqual(ran.splice(0), ['diff-tree']);
     // In as many processes as can run at once, a few files each, or in two.
     for (const per of [1, 25]) {
-      assert.equal((await diffTree(repo, [from, to], RENAME_ARGS, [], 0, per)).toString('latin1'), whole);
-      const pairs = ran.splice(0);
-      assert.deepEqual([pairs[0], pairs.length], ['diff-tree', 1 + (per === 1 ? MAX_RUNNING : 2)]);
-      assert.ok(pairs.slice(1).every((p) => p === 'diff-pairs'));
+      const pairs = (await diffTree(repo, [from, to], RENAME_ARGS, [], 0, per)).toString('latin1');
+      // The same files, tokens and all (so the same patches): only those moved as they are come first.
+      assert.deepEqual(parseDiff(pairs, 'x'), parseDiff(whole, 'x'));
+      if (!moves.length) assert.equal(pairs, whole);
+      else assert.ok(pairs.startsWith(`:100644 100644 ${g('rev-parse', 'HEAD:to/a b')}`) && pairs.includes(`\0\0diff --git a/${x}/a b b/${y}/a b\nsimilarity index 100%\nrename from ${x}/a b\nrename to ${y}/a b\ndiff --git a/${x}/exact`));
+      const procs = ran.splice(0);
+      assert.deepEqual([procs[0], procs.length], ['diff-tree', 1 + (per === 1 ? MAX_RUNNING : 2)]);
+      assert.ok(procs.slice(1).every((p) => p === 'diff-pairs'));
     }
   }
 });
