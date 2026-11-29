@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, beforeEach, test } from 'node:test';
 import { Repo } from '../src/server/repo.ts';
+import { commitDiff } from '../src/server/diff.ts';
 import { abortOp } from '../src/server/sync.ts';
 import { autostash, restoreAutostash } from '../src/server/carry.ts';
 import { MAX_AGE_MS, MAX_COUNT, pruneRefs } from '../src/server/retention.ts';
@@ -35,6 +36,30 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'legit-test-'));
   dirs.push(dir);
   git('init', '-q', '-b', 'main');
+});
+
+test("a rewritten commit's diff, kept from before (rewording, squashing what the squash view showed), is the one git gives", async () => {
+  commit('one', { f: '1\n' });
+  const b = commit('two', { f: '2\n', g: 'g\n' });
+  const c = commit('three', { g: 'h\n', h: 'new\n' });
+  const d = commit('four', { f: '4\n' });
+  const repo = await Repo.open(dir);
+  const files = (x: { files: unknown[] }) => JSON.stringify(x.files);
+  await Promise.all([repo.diff(c), repo.diff(d), repo.diff(`q${c}-${b}`)]);
+  // Rewording two: three and four keep their files and their parents' files.
+  let r = await repo.edit({ sha: b, subject: 'two!', body: '', coauthors: [], author: { name: 'Ann', email: 'ann@x.org' } });
+  for (const [old, now] of [[c, r.renamed[c]], [d, r.renamed[d]]]) {
+    const got = await repo.diff(now);
+    assert.equal(got.sha, now);
+    assert.equal(files(got), files(await commitDiff(repo.git, now)));
+    assert.equal(files(got), files(await repo.diff(old)));
+  }
+  await repo.undo();
+  r = await repo.squash({ shas: [c, b], subject: 'two and three', body: '', coauthors: [] });
+  const squashed = r.renamed[b];
+  const got = await repo.diff(squashed);
+  assert.equal(got.sha, squashed);
+  assert.equal(files(got), files(await commitDiff(repo.git, squashed)));
 });
 
 test('edit message, author and co-authors of an old commit', async () => {

@@ -1140,6 +1140,11 @@ export class Repo {
       };
       const shas = await this.rewriteOrStop('squash', chain, k, [...kept.map((src) => ({ src })), target], true, todo);
       if (!shas) return this.result(await this.state(), [], []);
+      // Commits next to each other squash to their newest's files on their oldest's parent: the diff the squash view showed (see `squashDiff`).
+      const newest = chain[rest.at(-1)!];
+      if (idx.every((i, j) => !j || i === idx[j - 1] - 1) && (await this.git.commit(shas.at(-1)!)).tree === newest.tree) {
+        this.sameDiffs([[`q${newest.sha}-${chain[k].sha}`, shas.at(-1)!]]);
+      }
       const renamed: [RawCommit, string][] = kept.map((c, i) => [c, shas[i]]);
       for (const i of idx) renamed.push([chain[i], shas.at(-1)!]);
       return this.result(await this.state(), renamed, [shas.at(-1)!]);
