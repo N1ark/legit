@@ -49,6 +49,8 @@ test("avatars: known ones are answered without waiting for GitHub's lookups, whi
   const { execFileSync } = await import('node:child_process');
   const { Git } = await import('../src/server/git.ts');
   const { avatars } = await import('../src/server/avatars.ts');
+  // With NODE_USE_SYSTEM_CA, lookups first wait for the system's certificates (see tlsReady): not what's timed here.
+  await (await import('../src/server/gh/client.ts')).tlsReady();
   const dir = mkdtempSync(join(tmpdir(), 'legit-avatars-'));
   let asked = 0;
   const real = globalThis.fetch;
@@ -83,6 +85,8 @@ test("avatars: emails are only looked up for a repository on github.com, not a h
   const { execFileSync } = await import('node:child_process');
   const { Git } = await import('../src/server/git.ts');
   const { avatars } = await import('../src/server/avatars.ts');
+  // With NODE_USE_SYSTEM_CA, lookups first wait for the system's certificates (see tlsReady): not what's timed here.
+  await (await import('../src/server/gh/client.ts')).tlsReady();
   const dir = mkdtempSync(join(tmpdir(), 'legit-avatars-'));
   const asked: string[] = [];
   const real = globalThis.fetch;
