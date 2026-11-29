@@ -93,14 +93,17 @@
     const key = work.changes.sha;
     pending++;
     queue = queue.then(async () => {
+      // The state the last pick brought back is the one to show (asked for again only if it failed).
+      let r: OpResult | null = null;
       try {
-        await request<OpResult>(on ? '/api/stage' : '/api/unstage', { key, selection });
+        r = await request<OpResult>(on ? '/api/stage' : '/api/unstage', { key, selection });
       } catch (e) {
         toast.error(e);
         resync = true;
       } finally {
         if (--pending === 0) {
-          app.refresh();
+          if (r) app.took(r);
+          else app.refresh();
           load();
         }
       }

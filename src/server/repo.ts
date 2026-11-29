@@ -23,7 +23,7 @@ import { runWithProgress } from './progress.ts';
 import { pruneRefs } from './retention.ts';
 import { STASH_NOTE, fetchFrom, networkEnv, syncState } from './sync.ts';
 import { stashDiff, stashFor } from './stash.ts';
-import { stagingOf, workCounts, workDiff } from './work.ts';
+import { shownWork, stagingOf, workCounts, workDiff } from './work.ts';
 import { emit, restage } from './staging.ts';
 import { ASIDE, autostash, moveWork, restoreAutostash } from './carry.ts';
 import { followSubmodules, submoduleSnapshot } from './follow.ts';
@@ -1212,7 +1212,7 @@ export class Repo {
     await this.idle();
     const head = await this.head();
     if (!head) throw new GitError('This branch has no commits yet.');
-    const { diff, index } = await workDiff(this.git, '');
+    const { diff, index } = await shownWork(this.git);
     return this.snapshot(`work:${index}`, diff);
   }
 

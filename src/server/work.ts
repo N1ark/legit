@@ -22,10 +22,76 @@ const MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
 const SETTLED_MS = 2000;
 
 /**
+ * Changes seen, for repositories whose files, index and HEAD are watched (by the server): while none
+ * has been seen since a look at the uncommitted changes started, what it found is what another would
+ * (window focus, a page reloaded, an event answered twice), so it's given again rather than every
+ * file looked at again. Unwatched (tests, or the watcher gave up), every look is a new one.
+ */
+const watched = new WeakMap<Git, { seen: number }>();
+/** What was found, by kind, and as of which change. */
+const found = new WeakMap<Git, Map<string, { seen: number; stamp: string; at: number; value: Promise<unknown> }>>();
+/** Given again for this long at most, should the watcher ever miss a change. */
+const MAX_REUSE_MS = 60_000;
+
+/** The repository's files, index and HEAD are watched from now on, and `workChanged` called on any change. */
+export function watchWork(git: Git) {
+  watched.set(git, { seen: 0 });
+}
+
+/** No longer watched (the watcher gave up): every look is a new one. */
+export function unwatchWork(git: Git) {
+  watched.delete(git);
+  found.delete(git);
+}
+
+/** Something that may change what's uncommitted (a file, the index, HEAD) changed, or is about to. */
+export function workChanged(git: Git) {
+  const w = watched.get(git);
+  if (w) w.seen++;
+}
+
+/** HEAD and the index file as they are, checked too, so a change the watcher has yet to say is never missed. */
+async function headAndIndex(git: Git): Promise<string> {
+  const [head, index] = await Promise.all([git.headState().then((h) => h.head ?? ''), statOf(join(git.gitDir, 'index'))]);
+  return `${head} ${index}`;
+}
+
+/** What `look` finds, or what it found last if nothing changed since it started (see `watched`); one look at a time for all who ask. */
+async function reuse<T>(git: Git, kind: string, look: () => Promise<T>): Promise<T> {
+  const w = watched.get(git);
+  if (!w) return look();
+  const seen = w.seen;
+  const stamp = await headAndIndex(git);
+  let byKind = found.get(git);
+  if (!byKind) found.set(git, (byKind = new Map()));
+  const had = byKind.get(kind);
+  if (had && had.seen === seen && w.seen === seen && had.stamp === stamp && Date.now() - had.at < MAX_REUSE_MS) return had.value as Promise<T>;
+  const entry = { seen, stamp, at: Date.now(), value: look() };
+  byKind.set(kind, entry);
+  entry.value.catch(() => byKind.get(kind) === entry && byKind.delete(kind));
+  return entry.value;
+}
+
+type Counts = { counts: { staged: number; unstaged: number; untracked: number }; unmerged: boolean | null };
+
+/**
  * Files with staged changes, unstaged changes, and untracked files; and whether any is conflicted
  * (unmerged in the index), null when status couldn't say.
  */
-export async function workCounts(git: Git): Promise<{ counts: { staged: number; unstaged: number; untracked: number }; unmerged: boolean | null }> {
+export async function workCounts(git: Git): Promise<Counts> {
+  const c = await reuse(git, 'counts', () => countWork(git));
+  return { counts: { ...c.counts }, unmerged: c.unmerged };
+}
+
+/**
+ * The uncommitted changes as `workDiff` lists them, given again while nothing changed (see `watched`).
+ * For showing them only: what's staged or discarded is checked against a new listing.
+ */
+export function shownWork(git: Git): Promise<{ diff: CommitDiff; index: string }> {
+  return reuse(git, 'diff', () => workDiff(git, ''));
+}
+
+async function countWork(git: Git): Promise<Counts> {
   const r = await git.run(['status', '--porcelain=v2', '-z', '--untracked-files=normal'], {
     env: NO_LOCKS,
     allowFail: true,

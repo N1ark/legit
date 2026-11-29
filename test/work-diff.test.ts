@@ -4,7 +4,7 @@ import { utimesSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { CommitDiff } from '../src/shared/types.ts';
 import { Git, type RunOpts } from '../src/server/git.ts';
-import { workDiff } from '../src/server/work.ts';
+import { shownWork, unwatchWork, watchWork, workChanged, workCounts, workDiff } from '../src/server/work.ts';
 import { setup } from './util.ts';
 
 const t = setup();
@@ -118,4 +118,55 @@ test('listing uncommitted changes looks at only the staged files a second time, 
   write('d', 'd\n');
   assert.deepEqual(await stages(), [['a', 'none'], ['b', 'all'], ['c', 'some'], ['d', 'some']]);
   assert.deepEqual(statuses.splice(0), [['b', 'c', 'd']]);
+});
+
+test('watched, a look at uncommitted changes is given again until a change is seen, or the index or HEAD changes', async () => {
+  const { git, write, commit } = t;
+  commit('base', { a: 'a\n', b: 'b\n' });
+  write('a', 'A\n');
+  const repo = await Git.open(t.dir);
+  let looks = 0;
+  const run = repo.run.bind(repo);
+  repo.run = (args: string[], opts?: RunOpts) => {
+    if (args[0] === 'status' || args.includes('--others')) looks++;
+    return run(args, opts);
+  };
+  const counts = async () => (await workCounts(repo)).counts;
+  const listed = async () => (await shownWork(repo)).diff.files.map((f) => [f.path, f.stage]);
+  const one = { staged: 0, unstaged: 1, untracked: 0 };
+  // Unwatched, every look is a new one.
+  await counts();
+  await counts();
+  assert.equal(looks, 2);
+  watchWork(repo);
+  try {
+    looks = 0;
+    // Asked together or one after the other: one look.
+    assert.deepEqual(await Promise.all([counts(), counts()]), [one, one]);
+    assert.deepEqual(await listed(), [['a', 'none']]);
+    assert.deepEqual(await counts(), one);
+    assert.deepEqual(await listed(), [['a', 'none']]);
+    assert.equal(looks, 2);
+    // A file changing, as the watcher says.
+    write('n', 'n\n');
+    workChanged(repo);
+    assert.deepEqual(await counts(), { staged: 0, unstaged: 1, untracked: 1 });
+    assert.deepEqual(await listed(), [['a', 'none'], ['n', 'none']]);
+    // The index changing (staging), told or not.
+    git('add', 'a');
+    assert.deepEqual(await counts(), { staged: 1, unstaged: 0, untracked: 1 });
+    assert.deepEqual(await listed(), [['a', 'all'], ['n', 'none']]);
+    // HEAD moving.
+    git('commit', '-qm', 'a');
+    assert.deepEqual(await counts(), { staged: 0, unstaged: 0, untracked: 1 });
+    assert.deepEqual(await listed(), [['n', 'none']]);
+    // No longer watched: looked at again.
+    unwatchWork(repo);
+    looks = 0;
+    await counts();
+    await counts();
+    assert.equal(looks, 2);
+  } finally {
+    unwatchWork(repo);
+  }
 });
