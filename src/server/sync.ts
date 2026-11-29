@@ -18,6 +18,7 @@ import { submoduleHead } from './submodules.ts';
 import { type Git, GitError, type RawCommit, fromUtf8, toUtf8 } from './git.ts';
 import type { Repo } from './repo.ts';
 import { ASIDE, autostash, moveWork, withAutostash } from './carry.ts';
+import { UPSTREAM } from './base.ts';
 import { runWithProgress } from './progress.ts';
 import { pruneRefs } from './retention.ts';
 
@@ -302,10 +303,18 @@ export function fetchFrom(git: Git, remote: string): Promise<void> {
   return p;
 }
 
-/** Every remote, at once; one that fails doesn't stop the others, and the error names it. */
-export async function fetchRemote(repo: Repo): Promise<SyncResult> {
-  const remotes = (await repo.git.remotes()).names;
+/**
+ * Every remote, at once; one that fails doesn't stop the others, and the error names it. With `base`, only the
+ * remote that default branch is on (see base.ts), for "Rebase on main": another remote that's slow, or out of
+ * reach until the timeout, doesn't hold it up.
+ */
+export async function fetchRemote(repo: Repo, req: { base?: unknown } = {}): Promise<SyncResult> {
+  let remotes = (await repo.git.remotes()).names;
   if (!remotes.length) throw new GitError('This repository has no remote to fetch from.');
+  if (req.base === 'base' || req.base === 'upstreamBase') {
+    const remote = req.base === 'upstreamBase' ? UPSTREAM : await remoteFor(repo.git, await repo.currentBranch());
+    if (remote && remotes.includes(remote)) remotes = [remote];
+  }
   const results = await Promise.allSettled(remotes.map((r) => fetchFrom(repo.git, r)));
   const fetched = remotes.filter((_, i) => results[i].status === 'fulfilled');
   const failed = results.flatMap((r) => (r.status === 'rejected' ? [r.reason instanceof Error ? r.reason.message : String(r.reason)] : []));

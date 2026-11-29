@@ -1002,9 +1002,9 @@ class App {
     if (!base) return toast("There's no default branch to rebase on, or you're on it.");
     if (this.repo?.push) {
       this.fetchingBase = which;
-      const fetched = await this.fetchRemote(true).finally(() => (this.fetchingBase = false));
-      if (!fetched) {
-        toast(`${base.name} may not be the latest: ${this.fetchError}`, {
+      const failed = await this.fetchBase(which).finally(() => (this.fetchingBase = false));
+      if (failed) {
+        toast(`${base.name} may not be the latest: ${failed}`, {
           kind: 'error',
           timeout: 15_000,
           action: { label: 'Rebase anyway', run: () => this.rebaseOnBaseNow(which, base.name) },
@@ -1013,6 +1013,21 @@ class App {
       }
     }
     return this.rebaseOnBaseNow(which, base.name);
+  }
+
+  /**
+   * Fetch only the remote the default branch (`which`) is on, then refresh: another remote, slow or out of
+   * reach, doesn't hold the rebase up. Why it failed, if it did.
+   */
+  private async fetchBase(which: 'base' | 'upstreamBase'): Promise<string | null> {
+    try {
+      await request<SyncResult>('/api/fetch', { base: which });
+      return null;
+    } catch (e) {
+      return (this.fetchError = e instanceof Error ? e.message : String(e));
+    } finally {
+      await this.refresh();
+    }
   }
 
   /** `name`: what was asked for, in case the fetch made it no longer worth showing (upstream's caught up with main). */

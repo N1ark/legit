@@ -93,6 +93,12 @@ test('fetch: every remote, and one that fails is named while the others still la
   git('remote', 'set-url', 'upstream', 'ssh://git@nonexistent.invalid/x.git');
   await assert.rejects(fetchRemote(repo), /Fetched origin, but:\nCouldn't fetch from upstream/);
   assert.equal(git('rev-parse', 'origin/main'), next);
+
+  // For "Rebase on main", only the default branch's remote: one out of reach elsewhere doesn't hold it up.
+  const last = theyPush('last', { t: '3\n' });
+  assert.equal((await fetchRemote(repo, { base: 'base' })).message, 'Fetched origin.');
+  assert.equal(git('rev-parse', 'origin/main'), last);
+  await assert.rejects(fetchRemote(repo, { base: 'upstreamBase' }), (e: Error) => /^Couldn't fetch from upstream/.test(e.message));
 });
 
 test('pull fast-forwards, carrying local changes along, and can be undone', async () => {
