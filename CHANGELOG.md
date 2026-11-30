@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.31.2 — 2026-11-30
+
+Still for a machine kept busy by a build, from logs of one: fewer gits, and none waiting on another.
+
+- A build in an ignored folder (a cargo build in `target/`, or in a worktree inside it) no longer piles up gits: uncommitted changes are looked at one look at a time, each asking git once, and staging or editing meanwhile no longer makes legit ask again what the build's folder is (before: six `git check-ignore` at once, 2–8 s each, holding up everything else).
+- Editing a line runs 3 gits instead of 8 (it was 16 in 0.30.0): how far the branch is from its upstream and main, and which commits are pushed, are worked out from before the edit; the commits after it are replayed without git when they touch other files; git reads the new commits back through the one it already runs. Dropping, reordering and rewording commits gain the same way.
+- The pull requests inbox and the notifications come at once (2–17 ms instead of 1.6–2.6 s), from what was last loaded, while GitHub is asked again behind them; what changed then shows.
+- Settings opens without reading Zed's extensions one file after another (3.4 s on a busy machine); the state no longer waits for a `rev-parse` of main; after fetching several remotes, git's housekeeping waits for all of them.
+- After an edit, a big commit's other files keep their contents and colours, and the edited one is drawn once, highlighted, not plain first.
+
 ## 0.31.1 — 2026-11-30
 
 More for a machine kept busy by a build. Measured with every core taken and legit at a lowered priority, gits per request and time:
