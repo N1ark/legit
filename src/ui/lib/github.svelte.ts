@@ -60,6 +60,21 @@ export function ghRequest<T>(name: string, query?: Record<string, string | numbe
   return readSlot(name, () => request<T>(`/api/gh/${name}${qs}`));
 }
 
+const reloads = new Map<string, () => void>();
+
+/**
+ * Ask for `name` again when the server says GitHub's answer changed: for reads it answers with what it
+ * last had (the pull requests, the notifications), asking GitHub again behind them.
+ */
+export function onGhChange(name: string, reload: () => void) {
+  reloads.set(name, reload);
+}
+
+/** The server's `github` event: GitHub's answer to `name` is no longer what the page was given. */
+export function ghChanged(name: string) {
+  reloads.get(name)?.();
+}
+
 /** POST `body` to `/api/gh/<name>`. */
 export const ghPost = <T,>(name: string, body: unknown = {}) => ghRequest<T>(name, undefined, body);
 

@@ -9,6 +9,8 @@ import { imageType, renderKind } from '../shared/files.ts';
 import { avatars } from './avatars.ts';
 import './gh/mock/index.ts';
 import { githubRoute, warmGithub } from './gh/routes.ts';
+import { onGithubChange } from './gh/client.ts';
+import { ghRepos } from './gh/context.ts';
 import {
   checkoutRemote, createBranch, deleteBranch, deleteRemoteBranch, deletedBranches, remoteBranches, renameBranch, restoreBranch,
   deleteBranches, deleteRemoteBranches, localBranches, remotes, setUpstream, unsetUpstream,
@@ -322,6 +324,12 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
   const stopProgress = onProgress((root, p) => {
     if (root !== repo.git.root) return;
     for (const c of clients) c.write(`event: progress\ndata: ${JSON.stringify(p)}\n\n`);
+  });
+  // GitHub said something else than what the page was last given (its pull requests, the notifications): a `github` event, naming it.
+  const stopGithub = onGithubChange(async (what, base) => {
+    if (!clients.size || isGone()) return;
+    if (base && (await ghRepos(repo).catch(() => null))?.base !== base) return;
+    for (const c of clients) c.write(`event: github\ndata: ${JSON.stringify(what)}\n\n`);
   });
   /** Counts every event the watches below see, ignored or not, and every request that may change something (see `ahead`). */
   let changes = 0;
@@ -838,6 +846,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
           clearTimeout(aheadTimer);
           clearTimeout(idleTimer);
           stopProgress();
+          stopGithub();
           for (const c of clients) c.end();
           server.close();
         },

@@ -9,8 +9,8 @@ import { after, mock, test } from 'node:test';
 process.env.LEGIT_GITHUB_MOCK = '1';
 const { Repo } = await import('../src/server/repo.ts');
 await import('../src/server/gh/mock/index.ts');
-const { mockCalls, mockLimits } = await import('../src/server/gh/mock/registry.ts');
-const { cached, graphql, rest } = await import('../src/server/gh/client.ts');
+const { db, mockCalls, mockLimits } = await import('../src/server/gh/mock/registry.ts');
+const { cached, graphql, onGithubChange, rest, revalidated } = await import('../src/server/gh/client.ts');
 const { ghRepos } = await import('../src/server/gh/context.ts');
 const { githubRoute, warmGithub } = await import('../src/server/gh/routes.ts');
 
@@ -82,7 +82,76 @@ test('a server warms what the page asks first: those answers come without asking
   assert.equal(checks.sha, head);
   // Only the first look is warmed: the poll after it asks GitHub.
   assert.deepEqual(await calls(() => get('checks', { sha: head, pr: String(pr.number) })), ['GraphQL CommitChecks']);
-  assert.deepEqual((await calls(() => get('notifs'))).filter((c) => c.startsWith('GET')), ['GET /notifications']);
+  // The notifications and pull requests are kept (see below): the page's first look at them doesn't ask GitHub either.
+  assert.deepEqual(await calls(() => Promise.all([get('notifs'), get('prInbox')])), []);
+});
+
+test('the pull requests and notifications come at once as last loaded, asked for again behind that, and the page is told when they change', async () => {
+  const repo = await Repo.open(demo);
+  const get = (name: string, q: Record<string, string> = {}) => githubRoute(repo, 'GET', name, new URLSearchParams(q)) as Promise<any>;
+  const heard: string[] = [];
+  const stop = onGithubChange((what, base) => heard.push(`${what} ${base}`));
+  const pull = db.pulls.find((p: any) => p.number === 14);
+  const title = pull.title;
+  const later = (ms: number) => mock.timers.enable({ apis: ['Date'], now: Date.now() + ms });
+  const told = () => new Promise<void>((done) => { const off = onGithubChange(() => (off(), done())); });
+  try {
+    const first = await get('prInbox');
+    const notifs = await get('notifs');
+    // Just loaded: as it is.
+    assert.deepEqual(await calls(async () => assert.deepEqual(await get('prInbox'), first)), []);
+    // A little old: still given at once, while GitHub is asked again; the same again isn't said.
+    later(30_000);
+    assert.deepEqual(await calls(async () => assert.deepEqual(await get('prInbox'), first)), ['GraphQL PrInbox']);
+    assert.ok((await calls(async () => assert.deepEqual(await get('notifs'), notifs))).includes('GET /notifications'));
+    await new Promise((r) => setTimeout(r, 500));
+    assert.deepEqual(heard, []);
+    // Changed on GitHub: the old one at once, the new one once said.
+    pull.title = 'Renamed on GitHub';
+    mock.timers.reset();
+    later(60_000);
+    const saying = told();
+    assert.deepEqual(await get('prInbox'), first);
+    await saying;
+    assert.deepEqual(heard, ['prInbox acme/widgets']);
+    assert.deepEqual(await calls(async () => assert.equal((await get('prInbox')).items.find((p: any) => p.number === 14).title, 'Renamed on GitHub')), []);
+    // Kept too long (the Mac slept): it waits for GitHub.
+    pull.title = title;
+    mock.timers.reset();
+    later(20 * 60_000);
+    assert.equal((await get('prInbox')).items.find((p: any) => p.number === 14).title, title);
+  } finally {
+    mock.timers.reset();
+    pull.title = title;
+    stop();
+  }
+});
+
+test('a revalidation that fails drops what was kept, and says so: the next ask waits and gets the error', async () => {
+  const store = new Map();
+  const heard: string[] = [];
+  const stop = onGithubChange((what) => heard.push(what));
+  let fail = false;
+  let n = 0;
+  const ask = () => revalidated(store, 'k', { ms: 50, max: 10_000, what: 'thing', repo: null }, async () => {
+    n++;
+    if (fail) throw new Error('GitHub is down');
+    return n;
+  });
+  try {
+    assert.equal(await ask(), 1);
+    assert.equal(await ask(), 1);
+    await new Promise((r) => setTimeout(r, 60));
+    fail = true;
+    assert.equal(await ask(), 1);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(heard, ['thing']);
+    await assert.rejects(ask(), /GitHub is down/);
+    fail = false;
+    assert.equal(await ask(), 4);
+  } finally {
+    stop();
+  }
 });
 
 test('the status brings the pull request of the branch asked about when the server has it at hand', async () => {

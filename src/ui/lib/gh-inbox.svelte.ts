@@ -2,7 +2,7 @@
 // refresh and when opened, and one by number looked up as it's typed.
 
 import { persisted, toast } from 'purr';
-import { gh, ghRequest, sameData } from './github.svelte.ts';
+import { gh, ghRequest, onGhChange, sameData } from './github.svelte.ts';
 import type { InboxList, InboxPage, InboxPr, PrInbox } from '../../shared/gh-inbox.ts';
 import { addPage } from './gh-inbox.ts';
 
@@ -34,6 +34,11 @@ class Inbox {
     });
     this.loading = run;
     return run;
+  }
+
+  /** The server has newer lists than those it gave: ask again, once what's under way is in. */
+  changed() {
+    if (gh.ready && this.data) void (this.loading ?? Promise.resolve()).then(() => this.load());
   }
 
   private async fetch(fresh: boolean) {
@@ -95,3 +100,4 @@ class Inbox {
 }
 
 export const inbox = new Inbox();
+onGhChange('prInbox', () => inbox.changed());

@@ -14,7 +14,7 @@ import { prfilesGet, prfilesPost } from './prfiles.ts';
 import { prviewGet, prviewPost } from './prview.ts';
 import { prdiffGet, prdiffPost, sweepPrRefs } from './prdiff.ts';
 import { reviewGet, reviewPost } from './review.ts';
-import { inboxGet } from './inbox.ts';
+import { inboxGet, prInbox } from './inbox.ts';
 import { emojisGet } from './emojis.ts';
 import { checkoutPost } from './checkout.ts';
 import { suggestionsPost } from './suggestions.ts';
@@ -122,7 +122,7 @@ function warmAround(repo: Repo, branch: string, pr: PullRequest | null): Promise
 /**
  * Ask GitHub what the page asks first while it loads, so the answers are there when it does: the
  * token and who it is (with no repo yet, for a spare server), and the repo's branch's pull
- * request, what follows it, and the notifications. Nothing for a repo that isn't on GitHub.
+ * request, what follows it, its pull requests and the notifications. Nothing for a repo that isn't on GitHub.
  * Called as the server starts and as it serves the page.
  */
 export async function warmGithub(repo?: Repo) {
@@ -133,14 +133,15 @@ export async function warmGithub(repo?: Repo) {
     if (!MOCK && !(await githubToken())) return;
     const viewer = viewerLogin();
     if (!repo) return void (await viewer);
-    const notifs = warmNotifications();
+    // Failures are for the page to hear of, when it asks.
+    const lists = Promise.all([warmNotifications(), prInbox(repo)]).catch(() => {});
     const branch = await repo.currentBranch();
-    if (!branch) return void (await Promise.all([viewer, notifs]));
+    if (!branch) return void (await Promise.all([viewer, lists]));
     // The pull request it had last time is most likely still the one: what follows it needn't wait.
     const last = await knownPr(repo, branch, true);
     const early = warmAround(repo, branch, last ?? null);
     const pr = await prForBranch(repo, branch);
-    await Promise.all([viewer, notifs, early, pr?.number !== last?.number || pr?.headSha !== last?.headSha ? warmAround(repo, branch, pr) : null]);
+    await Promise.all([viewer, lists, early, pr?.number !== last?.number || pr?.headSha !== last?.headSha ? warmAround(repo, branch, pr) : null]);
   } catch {
     // The page's own requests say what went wrong.
   }

@@ -2,7 +2,7 @@
 // or through a team), yours, assigned to you, and every open one. One query of four searches per
 // refresh; any one by number (closed or merged too) on its own.
 
-import { GithubError, cached, graphql } from './client.ts';
+import { GithubError, type Kept, graphql, revalidated } from './client.ts';
 import { needGhRepos } from './context.ts';
 import { PR_FIELDS, toPullRequest } from './pulls.ts';
 import type { CheckState } from '../../shared/gh-prview.ts';
@@ -91,13 +91,19 @@ export async function prInboxMore(repo: Repo, list: unknown, after: unknown): Pr
   };
 }
 
-const TTL = 20_000;
-const inboxes = new Map<string, { at: number; value: Promise<PrInbox> }>();
+/** Answered as it is for this long; then still, while GitHub is asked again behind it. */
+const STALE = 20_000;
+/** Older than this (the window was in the background for long, the Mac slept), it waits for GitHub. */
+const KEEP = 10 * 60_000;
+const inboxes = new Map<string, Kept<PrInbox>>();
 
+/**
+ * The lists, as last loaded: the query takes GitHub a couple of seconds, which the page then waited for on
+ * every refresh. A newer answer that differs is pushed to the page (`onGithubChange`), which asks again.
+ */
 export async function prInbox(repo: Repo, fresh = false): Promise<PrInbox> {
   const r = await needGhRepos(repo);
-  if (fresh) inboxes.delete(r.base);
-  return cached(inboxes, r.base, TTL, async () => {
+  return revalidated(inboxes, r.base, { ms: STALE, max: KEEP, fresh, what: 'prInbox', repo: r.base }, async () => {
     const q = (list: InboxList) => query(r.base, list);
     return toInbox(await graphql(INBOX_QUERY, { review: q('review'), mine: q('mine'), assigned: q('assigned'), open: q('open') }));
   });

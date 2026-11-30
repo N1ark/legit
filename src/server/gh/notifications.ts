@@ -1,7 +1,7 @@
 // The signed-in user's GitHub notifications (REST only: GraphQL has none). Polled with
 // If-Modified-Since, so a poll that finds nothing new costs no rate limit.
 
-import { GithubError, rest, restSince, takeWarm, warm } from './client.ts';
+import { GithubError, type Kept, rest, restSince, revalidated } from './client.ts';
 import { resolveRefs } from './issues.ts';
 import { log } from '../log.ts';
 import type { GhNotification, GhNotificationType, GhNotifications } from '../../shared/gh-notifications.ts';
@@ -102,10 +102,26 @@ async function list(fresh: boolean): Promise<GhNotifications> {
   return { ...last!.result, items: await withStates(last!.result.items) };
 }
 
+/** Answered as it is for this long; then still, while GitHub is asked again behind it. */
+const STALE = 15_000;
+/** Older than this (the window was in the background for long, the Mac slept), it waits for GitHub. */
+const KEEP = 10 * 60_000;
+const known = new Map<string, Kept<GhNotifications>>();
+
+/**
+ * The list as last loaded, with each pull request's and issue's state: asking GitHub for both takes it a
+ * second or two, which the page's poll then waited for. A newer list that differs is pushed to the page
+ * (`onGithubChange`), which asks again.
+ */
+const notifs = (fresh: boolean) => revalidated(known, 'notifs', { ms: STALE, max: KEEP, fresh, what: 'notifs', repo: null }, () => list(fresh));
+
+/** Our own write, in what's kept: the last page fetched, and the list as last answered. */
 function patch(ids: (id: string) => boolean, change: 'read' | 'done') {
-  if (!last) return;
-  const items = last.result.items;
-  last.result.items = change === 'done' ? items.filter((n) => !ids(n.id)) : items.map((n) => (ids(n.id) ? { ...n, unread: false } : n));
+  const apply = (items: GhNotification[]) => (change === 'done' ? items.filter((n) => !ids(n.id)) : items.map((n) => (ids(n.id) ? { ...n, unread: false } : n)));
+  if (last) last.result.items = apply(last.result.items);
+  const kept = known.get('notifs');
+  // A list asked for before the write may not have it: it's not kept (the next ask asks again).
+  if (kept?.value) Object.assign(kept, { value: { ...kept.value, items: apply(kept.value.items) }, going: undefined });
 }
 
 const threadId = (b: any): string => {
@@ -114,10 +130,10 @@ const threadId = (b: any): string => {
 };
 
 /** Fetch them ahead of the page's first look. */
-export const warmNotifications = () => warm('notifs', () => list(false));
+export const warmNotifications = () => notifs(false);
 
 export const notificationsGet: Record<string, GetRoute> = {
-  notifs: (_, q) => (q.get('fresh') === '1' ? list(true) : (takeWarm<GhNotifications>('notifs') ?? list(false))),
+  notifs: (_, q) => notifs(q.get('fresh') === '1'),
 };
 
 export const notificationsPost: Record<string, PostRoute> = {

@@ -37,7 +37,7 @@
   import Brand from './Brand.svelte';
   import GoneView from './GoneView.svelte';
   import { WORK, app, sideBySide } from './lib/app.svelte.ts';
-  import { gh } from './lib/github.svelte.ts';
+  import { gh, ghChanged } from './lib/github.svelte.ts';
   import { tracking } from './lib/gh-files.svelte.ts';
   import { reviews } from './lib/gh-review.svelte.ts';
   import { inbox } from './lib/gh-inbox.svelte.ts';
@@ -119,6 +119,7 @@
       else app.refresh();
     };
     events.addEventListener('progress', (e) => app.gotProgress(JSON.parse(e.data)));
+    events.addEventListener('github', (e) => ghChanged(JSON.parse(e.data)));
     // Connected again after the connection dropped (a busy or sleeping machine): what changed meanwhile wasn't said.
     let connected = false;
     events.onopen = () => {
