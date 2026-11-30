@@ -1569,9 +1569,11 @@ export class Repo {
     const { sha, upstream, remote, remoteRef } = view;
     const tip = !upstream ? null : upstream.startsWith('refs/remotes/') ? (view.remotes.get(upstream) ?? null) : await this.git.resolve(upstream);
     if (sha && upstream && remote && remoteRef && tip) {
-      const [ahead, behind] = await this.git.memo(`ahead-behind ${sha} ${tip}`, async () =>
-        (await this.git.text(['rev-list', '--left-right', '--count', `${sha}...${tip}`])).split(/\s+/).map(Number),
-      );
+      // Counted along with how far the default branch is (base.ts), by one git.
+      const [ahead, behind] = await this.git.memo(`ahead-behind ${sha} ${tip}`, async () => {
+        const a = await this.git.apart(upstream, tip, sha);
+        return [a.behind, a.ahead];
+      });
       // Asked only when the counts say it's needed (they've diverged): one git fewer otherwise, which counts on a busy machine.
       const rewritten = ahead > 0 && behind > 0 && (await this.hadTip(branch, tip));
       return { remote, branch: remoteRef.replace(/^refs\/heads\//, ''), publish: false, ahead, behind, rewritten, tip };

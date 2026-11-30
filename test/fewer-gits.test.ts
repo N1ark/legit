@@ -116,3 +116,30 @@ test("the conflict view's diff, a rebase's steps and the backups taken: as befor
   assert.deepEqual(r.state.commits.map((c) => c.subject), ['more', 'mine', 'theirs', 'base']);
   assert.ok((await repo.backups()).some((b) => b.label === 'rebase' && b.sha === tip));
 });
+
+test('how far the upstream, the default branch and upstream\'s are from HEAD: counted by one git, as rev-list counts them', async () => {
+  t.commit('one', { f: '1\n' });
+  const one = t.git('rev-parse', 'HEAD').trim();
+  t.commit('two', { f: '2\n' });
+  t.git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  t.git('reset', '-q', '--hard', one);
+  t.commit('mine', { g: '1\n' });
+  t.commit('mine too', { g: '2\n' });
+  t.git('update-ref', 'refs/remotes/origin/topic', 'HEAD~1');
+  t.git('update-ref', 'refs/remotes/upstream/main', 'refs/remotes/origin/main~1');
+  const head = t.git('rev-parse', 'HEAD').trim();
+  const git = await Git.open(t.dir);
+  const refs = ['refs/remotes/origin/main', 'refs/remotes/origin/topic', 'refs/remotes/upstream/main'];
+  const shas = refs.map((r) => t.git('rev-parse', r).trim());
+  const [counts, gits] = await counted(() => Promise.all(refs.map((r, k) => git.apart(r, shas[k], head))));
+  const want = shas.map((s) => {
+    const [behind, ahead] = t.git('rev-list', '--left-right', '--count', `${head}...${s}`).trim().split(/\s+/).map(Number);
+    return { ahead, behind };
+  });
+  assert.deepEqual(counts, want);
+  assert.equal(gits.get('for-each-ref'), 1);
+  assert.equal(gits.get('rev-list'), undefined);
+  // A ref that moved since it was read is counted as it was read, on its own.
+  const [moved] = await counted(() => git.apart('refs/remotes/origin/topic', shas[0], head));
+  assert.deepEqual(moved, want[0]);
+});

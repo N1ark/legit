@@ -47,7 +47,8 @@ export async function baseBranch(
   const pick = freshest(local, tracking, localBehind, remoteBehind);
   const target = pick === 'local' ? name : `${remote}/${name}`;
   const sha = pick === 'local' ? local! : tracking!;
-  const behind = await git.memo(`behind ${sha} ${head}`, async () => Number(await git.text(['rev-list', '--count', sha, '--not', head])));
+  const ref = pick === 'local' ? `refs/heads/${name}` : `refs/remotes/${remote}/${name}`;
+  const behind = await git.memo(`behind ${sha} ${head}`, async () => (await git.apart(ref, sha, head)).ahead);
   return { name: target, behind };
 }
 
@@ -70,7 +71,7 @@ export async function upstreamBase(
   const name = names.find((n) => refs.has(prefix + n));
   if (!name) return null;
   const sha = refs.get(prefix + name)!;
-  const count = (not: string) => git.memo(`behind ${sha} ${not}`, async () => Number(await git.text(['rev-list', '--count', sha, '--not', not])));
+  const count = (not: string) => git.memo(`behind ${sha} ${not}`, async () => (await git.apart(prefix + name, sha, not)).ahead);
   const behind = await count(head);
   if (!behind) return null;
   const b = await base;

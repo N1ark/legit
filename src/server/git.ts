@@ -327,6 +327,12 @@ const fileRef = (ref: string) => SHARED_REF.test(ref) && fileName(ref);
 /** A ref name git takes as it is, and finds as a file of that name. */
 const fileName = (ref: string) => !/[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{|\.lock$|\/$|\/\.|\/\//.test(ref);
 
+/** How far one commit is from another (see `Git.apart`). */
+export interface Apart {
+  ahead: number;
+  behind: number;
+}
+
 export class Git {
   readonly root: string;
   readonly gitDir: string;
@@ -555,6 +561,52 @@ export class Git {
     }
     memos.set(key, p);
     return p;
+  }
+
+  /** Counts asked for by `apart` and not yet asked of git, by the commit they're counted against. */
+  private apartWaiting = new Map<string, { ref: string; sha: string; done: (r: Promise<Apart>) => void }[]>();
+  /** for-each-ref's ahead-behind isn't known to this git (before 2.41): each count is a rev-list of its own. */
+  private noAheadBehind = false;
+
+  /**
+   * How far ref `ref`, at commit `sha`, is from commit `base`: `ahead`, the commits `sha` has that
+   * `base` lacks, and `behind`, those `base` has that it lacks (`rev-list --left-right --count base...sha`).
+   * Those asked about the same base together (the state asks how far the upstream, the default branch and
+   * upstream's are from HEAD, at once) are counted by one git, for-each-ref's ahead-behind, a process instead of several.
+   */
+  apart(ref: string, sha: string, base: string): Promise<Apart> {
+    if (this.noAheadBehind || !ref.startsWith('refs/')) return this.apartAlone(sha, base);
+    return new Promise((done) => {
+      const waiting = this.apartWaiting.get(base);
+      if (waiting) return void waiting.push({ ref, sha, done });
+      this.apartWaiting.set(base, [{ ref, sha, done }]);
+      // A moment for the others asked together to come (each a few file reads behind, at most).
+      setTimeout(() => {
+        const asked = this.apartWaiting.get(base)!;
+        this.apartWaiting.delete(base);
+        const counted = this.run(['for-each-ref', `--format=%(refname) %(objectname) %(ahead-behind:${base})`, ...new Set(asked.map((a) => a.ref))], {
+          allowFail: true,
+        }).then((r) => {
+          if (r.code !== 0) {
+            if (/ahead-behind/.test(r.err)) this.noAheadBehind = true;
+            return null;
+          }
+          const out = new Map<string, Apart>();
+          for (const l of r.out.toString('latin1').split('\n')) {
+            const [name, at, ahead, behind] = l.split(' ');
+            if (behind !== undefined) out.set(`${name} ${at}`, { ahead: Number(ahead), behind: Number(behind) });
+          }
+          return out;
+        }, () => null);
+        // A ref that moved since it was read (or wasn't there) is counted on its own, as it was read.
+        for (const a of asked) a.done(counted.then((m) => m?.get(`${a.ref} ${a.sha}`) ?? this.apartAlone(a.sha, base)));
+      }, 10);
+    });
+  }
+
+  private async apartAlone(sha: string, base: string): Promise<Apart> {
+    const [behind, ahead] = (await this.text(['rev-list', '--left-right', '--count', `${base}...${sha}`])).split(/\s+/).map(Number);
+    return { ahead, behind };
   }
 
   private stamp: Promise<string> | null = null;
