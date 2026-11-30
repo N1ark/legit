@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.31.0 — 2026-11-30
+
+More speed, mostly for a machine kept busy (a cargo build taking every core), where each git legit starts waits its turn for the CPU.
+
+- Pages stay quick while a build hogs the CPU: what git reads (config, branches, remotes, worktrees, the index's entries) is kept until a file it read changes, outside changes included, so it isn't asked again and again. With every core taken: the branch picker's remote branches in 33 ms instead of 949, a branch's pull request in 34 ms instead of 497, the branch list in 70 ms instead of 666, the state in 27 ms instead of 138. Editing a line runs 11 gits instead of 16 (1.1 s instead of 3.05 at a lowered priority).
+- A build writing into an ignored folder (`target/`, at any depth) no longer reloads *Uncommitted changes*, even when macOS reports only that a whole folder changed: a 25 s build went from 12 reloads and 106 gits to none and 4.
+- The branch picker shows at once, its ahead/behind counts following (2,500 upstreams in rust: before, 42 s of *Loading…*); its remote branches read only the commits not seen before (50k remote branches: 0.1 s instead of 0.45–0.76 once read). Deleting 100 branches takes 0.5 s instead of 14.7.
+- The stash list with 500 stashes opens in 0.23 s instead of 3.6; restoring a stash no longer lists every safety ref on the way.
+- A new worktree's submodules are cloned from the repository's own copies, so only what those lack is downloaded (rust's 10 submodules: about 6 s, instead of minutes from GitHub).
+- Big files get their colours far sooner: markdown that took 37 s in the app takes 0.8 s, a 27k-line Rust file 1.6 s → 0.06 s, files with a tree-sitter grammar almost twice as fast.
+- Hiding whitespace in a big diff no longer freezes the page (0.15 s instead of 2 to 12 s); scrolling a diff of thousands of files does a third less work.
+- Repositories kept in the background trim their caches again after a minute (broken in 0.30.0: a big commit's server 84 MB → 13 MB), and switching repository no longer keeps the page left in memory. Commits changing thousands of files find their generated ones in less than half the time.
+- Settings ▸ Logs shows which Legit wrote them (its version and commit), and *Copy* puts it first.
+
 ## 0.30.0 — 2026-11-29
 
 A performance pass, measured on big repositories (rust: 309k commits, 64k files; opam-repository: 70k commits).
