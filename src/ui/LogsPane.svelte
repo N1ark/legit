@@ -5,15 +5,17 @@
   import { loadLogs } from './lib/logs.ts';
 
   let text = $state<string | null>(null);
+  let build = $state('');
   let pre = $state<HTMLPreElement>();
 
   async function load() {
     try {
       const got = await loadLogs();
-      if (got === text) return;
+      build = got.build;
+      if (got.text === text) return;
       // Follow new lines unless scrolled up to read older ones.
       const atEnd = !pre || pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
-      text = got;
+      text = got.text;
       if (atEnd) requestAnimationFrame(() => pre && (pre.scrollTop = pre.scrollHeight));
     } catch (e) {
       if (text === null) toast.error(e);
@@ -29,13 +31,15 @@
   });
 
   async function copy() {
-    if (await copyText(text ?? '')) toast('Copied the logs');
+    // Which legit wrote them goes first: the first thing a bug report needs.
+    if (await copyText(`Legit ${build}\n${text ?? ''}`)) toast('Copied the logs');
     else toast.error("Couldn't copy the logs");
   }
 </script>
 
 <div class="logs">
   <div class="bar">
+    {#if build}<span class="build muted mono" title="This Legit's version and commit">Legit {build}</span>{/if}
     <Button size="sm" variant="ghost" disabled={!text} onclick={copy}><CopyRegular /> Copy</Button>
   </div>
   {#if text}
@@ -56,7 +60,18 @@
 
   .bar {
     display: flex;
-    justify-content: flex-end;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .build {
+    font-size: var(--fs-xs);
+    user-select: text;
+  }
+
+  /* Copy stays at the right with or without the version beside it. */
+  .bar > :global(:last-child) {
+    margin-left: auto;
   }
 
   pre {

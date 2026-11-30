@@ -21,6 +21,7 @@ import { grammarFiles, grammarProblems, syntaxes, zedGrammars } from './syntax.t
 import { openInZed, openUrl } from './editor.ts';
 import { generatedPaths } from './generated.ts';
 import { Git, GitError, fromUtf8 } from './git.ts';
+import { buildName } from './build.ts';
 import { log, logText } from './log.ts';
 import { profiled, serverTiming, watch } from './profile.ts';
 import { branchCommits, cherryPick, copyTo } from './pick.ts';
@@ -536,7 +537,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
   };
 
   async function api(req: IncomingMessage, res: ServerResponse, path: string, query: URLSearchParams) {
-    if (path === '/api/logs') return send(res, 200, JSON.stringify(logText()));
+    if (path === '/api/logs') return send(res, 200, JSON.stringify({ build: buildName(), log: logText() }));
     if (isGone()) {
       if (path !== '/api/events') return send(res, 410, await gone);
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });

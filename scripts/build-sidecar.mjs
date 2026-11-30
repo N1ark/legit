@@ -3,7 +3,7 @@
 // inside the app. The app then doesn't depend on whatever Node is installed.
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { build } from 'rolldown';
 
@@ -11,10 +11,16 @@ const root = join(import.meta.dirname, '..');
 const out = join(root, 'build', 'sidecar');
 mkdirSync(out, { recursive: true });
 
+// Which legit this is, for Settings ▸ Logs (src/server/build.ts): there's no checkout to ask once it's built.
+const legit = {
+  version: JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version,
+  commit: execFileSync('git', ['-C', root, 'describe', '--always', '--abbrev=10', '--dirty=+changes', '--exclude=*'], { encoding: 'utf8' }).trim(),
+};
+
 await build({
   input: join(root, 'src/server/sidecar.ts'),
   platform: 'node',
-  output: { file: join(out, 'main.mjs'), format: 'esm' },
+  output: { file: join(out, 'main.mjs'), format: 'esm', banner: `globalThis.__LEGIT_BUILD__ = ${JSON.stringify(legit)};` },
   logLevel: 'warn',
 });
 

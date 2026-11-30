@@ -85,8 +85,9 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('error', (e) => keep('error', e.error ?? e.message));
 window.addEventListener('unhandledrejection', (e) => keep('unhandled', e.reason));
 
-/** Both logs, oldest line first (the sort is stable: lines stamped alike keep their order). */
-export async function loadLogs(): Promise<string> {
-  const server = (await request<string>('/api/logs')).split('\n').filter(Boolean);
-  return [...server, ...page].sort((a, b) => a.slice(0, 23).localeCompare(b.slice(0, 23))).join('\n');
+/** Both logs, oldest line first (the sort is stable: lines stamped alike keep their order), and which legit wrote them (its version and commit). */
+export async function loadLogs(): Promise<{ build: string; text: string }> {
+  const { build, log } = await request<{ build: string; log: string }>('/api/logs');
+  const lines = [...log.split('\n').filter(Boolean), ...page].sort((a, b) => a.slice(0, 23).localeCompare(b.slice(0, 23)));
+  return { build, text: lines.join('\n') };
 }
