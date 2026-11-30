@@ -628,7 +628,17 @@ class App {
     if (sha === EDITING) return;
     const d = await this.diff(sha);
     const want = d.files.flatMap((f, i) => (f.rows && at.shown.includes(f.path) ? [i] : []));
-    if (want.length) await this.fileContents(d, want);
+    if (!want.length) return;
+    const res = await this.fileContents(d, want);
+    // Highlighted too (a line edited changes its file's), so they're drawn once, not plain and again a moment
+    // later; a busy worker holds the view up only so long.
+    const jobs = want.flatMap((i) => {
+      const f = d.files[i];
+      if (f.submodule || at.collapsed.includes(f.path) || at.expanded?.[f.path] || renderedPaths.has(f.path)) return [];
+      const rows = buildRows(res[i], expandable(f), noExpansion(), hideWhitespace.value);
+      return [highlight(highlightKey(d, i, f.syntax, undefined, rows.ws), f.path, rowHunks(rows), () => -1, () => true, f.syntax)];
+    });
+    if (jobs.length) await Promise.race([Promise.all(jobs), new Promise((r) => setTimeout(r, HIGHLIGHT_WAIT))]);
   }
 
   /** Where the shown commit's diff is scrolled to, when `sha` is the one shown. */
@@ -1127,8 +1137,18 @@ export interface RenderedText {
   text: string;
   table?: CsvIndex;
 }
-/** What identifies file i's diff: its token in a working-tree snapshot (unchanged files keep it across snapshots), else its place in the diff. */
-export const fileKey = (d: DiffSummary, i: number) => (d.files[i].token ? `${d.files[i].token}:${d.files[i].path}` : `${d.sha}:${i}`);
+/**
+ * What identifies file i's diff: its token in a working-tree snapshot (unchanged files keep it across snapshots), else
+ * the two versions it's between, as any diff of them is the same (a commit rewritten from its view, editing a line say,
+ * keeps its other files' contents and highlighting, as do the commits a rebase replays), else its place in the diff.
+ */
+export const fileKey = (d: DiffSummary, i: number) => {
+  const f = d.files[i];
+  if (f.token) return `${f.token}:${f.path}`;
+  // A working-tree snapshot's (w<n>) file without a token: its new side isn't a version git has.
+  if (!f.oldSha || !f.newSha || /^w\d+$/.test(d.sha)) return `${d.sha}:${i}`;
+  return `${f.oldMode} ${f.oldSha} ${f.newMode} ${f.newSha} ${f.status} ${f.binary ? 'b' : f.rows} ${f.oldPath ?? ''}:${f.path}`;
+};
 
 /** Highlighting's cache key for file i's rows: with grammar `syntax`, lines `x` shown between hunks, whitespace changes hidden (`ws`). */
 export const highlightKey = (d: DiffSummary, i: number, syntax: string | undefined, x: Expansion | undefined, ws: boolean) =>
@@ -1145,6 +1165,8 @@ export const conversationOrder = persisted<'oldest' | 'newest'>('legit:conversat
 
 /** Bigger files aren't highlighted ahead of being shown: the worker can't be interrupted. */
 const PREHIGHLIGHT_ROWS = 3000;
+/** How long a rewritten commit's view waits for the highlighting of the files it opens on (see `placeDiff`). */
+const HIGHLIGHT_WAIT = 250;
 
 /** `diffPosition` key of the view of the commit being edited (see EditView). */
 export const EDITING = 'editing';

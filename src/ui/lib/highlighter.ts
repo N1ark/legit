@@ -90,6 +90,14 @@ export function prepare(paths: string[] = []) {
 // With the page, in its own thread: the first diff then doesn't wait for the worker and Prism to load.
 if (typeof Worker !== 'undefined') prepare();
 
+/** The tokens worked out already under `key` (null: not highlighted), else undefined: rows shown with them at once aren't drawn plain first. */
+export function highlighted(key: string): Tokens | null | undefined {
+  if (!cache.has(key)) return undefined;
+  const t = cache.get(key)!;
+  remember(key, t);
+  return t;
+}
+
 /** File `path`'s tokens (null when it isn't highlighted), or undefined when the job was dropped before it ran, unwanted. */
 export function highlight(
   key: string,

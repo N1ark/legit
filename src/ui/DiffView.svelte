@@ -72,7 +72,7 @@
   import { type BlockLayout, heightAbove, layOut, threadCounts } from './lib/gh-threads.ts';
   import { type DiffPosition, app, hideWhitespace, highlightKey, sideBySide } from './lib/app.svelte.ts';
   import { lineEntries } from './lib/gh-issues.svelte.ts';
-  import { type Tokens, highlight, prepare, segments } from './lib/highlighter.ts';
+  import { type Tokens, highlight, highlighted, prepare, segments } from './lib/highlighter.ts';
   import { tip } from './lib/tip.ts';
   import { sized } from './lib/size.ts';
   import { wrappedOffsets, wrappedRows } from './lib/wrap.ts';
@@ -1054,7 +1054,13 @@
       (res) => {
         if (!alive) return;
         const next = { ...contents };
-        for (const i of want) next[i] = build(i, res[i]);
+        let tok = tokens;
+        for (const i of want) {
+          const rows = (next[i] = build(i, res[i]));
+          const t = rendered[i] ? undefined : knownTokens(i, rows);
+          if (t) tok = { ...tok, [i]: t };
+        }
+        tokens = tok;
         contents = next;
         if (restoring && want.includes(restoring.i)) restoreRow();
       },
@@ -1071,6 +1077,14 @@
 
   /** The highlighting asked for of each file's rows (its key), until it's in or dropped. */
   const asked = new WeakMap<FileRows, string>();
+
+  /** File i's highlighting when it's worked out already (then asked for), so its rows are drawn with it, not plain first and again a moment later. */
+  function knownTokens(i: number, rows: FileRows): Tokens | null | undefined {
+    const key = highlightKey(summary, i, files[i].syntax, expansions[i], rows.ws);
+    const t = highlighted(key);
+    if (t !== undefined) asked.set(rows, key);
+    return t;
+  }
 
   function queueHighlight(i: number, rows: FileRows) {
     const key = highlightKey(summary, i, files[i].syntax, expansions[i], rows.ws);
