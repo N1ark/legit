@@ -1,7 +1,7 @@
 // Local HTTP server: JSON API, change notifications (SSE), and the UI.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { basename, extname, join, normalize, sep } from 'node:path';
 import { fileBytes, fileContent, fileSizes, oldLines, precount, summarize } from './diff.ts';
@@ -26,8 +26,8 @@ import { log, logText } from './log.ts';
 import { profiled, serverTiming, watch } from './profile.ts';
 import { branchCommits, cherryPick, copyTo } from './pick.ts';
 import { onProgress } from './progress.ts';
-import { type TreeWatch, foldPaths, watchTree } from './watch.ts';
-import { unwatchWork, watchWork, workChanged } from './work.ts';
+import { KnownIgnored, type TreeWatch, foldPaths, watchTree } from './watch.ts';
+import { folderState, unwatchWork, watchWork, workChanged } from './work.ts';
 import {
   abortOp, conflictDiff, continueOp, fetchRemote, markResolved, mergeBranch, resolveBlock, resolveSubmodule, unresolveBlock, pull, rebaseBranch, rebuildBranch, rebuildPlan,
 } from './sync.ts';
@@ -156,12 +156,8 @@ async function ignored(git: Git, paths: string[]): Promise<Set<string> | null> {
   return r?.code === 0 || r?.code === 1 ? new Set(r.out.toString('utf8').split('\0')) : null;
 }
 
-/** Every path (relative to the root) is ignored by git, and isn't tracked. */
-async function allIgnored(git: Git, paths: string[]): Promise<boolean> {
-  if (!paths.length) return true;
-  const set = await ignored(git, paths);
-  return !!set && paths.every((p) => set.has(p));
-}
+/** Folders whose state (`folderState`) is kept, at most; past that, it starts again. */
+const MAX_FOLDER_STATES = 100;
 
 /** Changes in a folder a .gitignore (or info/exclude) governs may count, or not count, from now on. */
 const IGNORE_RULES = /(^|\/)\.gitignore$/;
@@ -271,8 +267,35 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       const [paths, any] = [[...changed], anyChange];
       [changed, anyChange] = [new Set(), false];
       if (!clients.size || isGone()) return;
-      if ((any || !(await allIgnored(repo.git, paths))) && !gone) for (const c of clients) c.write('data: work\n\n');
+      if ((any || !(await nothingShownChanged(paths))) && !gone) for (const c of clients) c.write('data: work\n\n');
     }, workDelay);
+  };
+  /** Paths (and the folders above them) git ignores: changes in them are dropped as they come. */
+  const quiet = new KnownIgnored();
+  /** What's shown of folders the system said changed, as last looked at (see `nothingShownChanged`). */
+  const folderStates = new Map<string, string>();
+  /**
+   * Changes at only `paths` can't have changed what's shown: each is ignored (and learnt, see `quiet`),
+   * or is a folder in which what's shown is as it was when one was last said to change. A folder is
+   * said to change, not a file in it, when the system lost track of what in it did (a build writing
+   * files faster than it can say each): looked at with a status of that folder alone.
+   */
+  const nothingShownChanged = async (paths: string[]): Promise<boolean> => {
+    if (!paths.length) return true;
+    const era = quiet.now();
+    const set = await ignored(repo.git, paths);
+    if (!set) return false;
+    const rest = paths.filter((p) => !set.has(p));
+    void quiet.learn(paths.filter((p) => set.has(p)), (ps) => ignored(repo.git, ps), era);
+    if (!rest.length) return true;
+    if (rest.length > 10) return false;
+    const states = await Promise.all(
+      rest.map(async (p) => ((await lstat(join(repo.git.root, p)).catch(() => null))?.isDirectory() ? folderState(repo.git, p) : null)),
+    );
+    if (folderStates.size > MAX_FOLDER_STATES) folderStates.clear();
+    const same = rest.every((p, k) => states[k] !== null && folderStates.get(p) === states[k]);
+    rest.forEach((p, k) => (states[k] === null ? folderStates.delete(p) : folderStates.set(p, states[k]!)));
+    return same;
   };
   // Fetches and pushes say how far they've got, as a `progress` event.
   const stopProgress = onProgress((root, p) => {
@@ -293,6 +316,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
   // Folders newly ignored, or no longer, are watched or not from then on.
   let rescanTimer: NodeJS.Timeout | undefined;
   const rescan = () => {
+    quiet.forget();
     clearTimeout(rescanTimer);
     rescanTimer = setTimeout(() => tree.rescan(), 500);
   };
@@ -302,6 +326,8 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     repo.git.root,
     (rel) => !NESTED_GIT.test(rel) || SUB_GIT_DIRS.test(rel),
     (name) => {
+      // In a folder git ignores (a build's target/, at any depth): nothing that can change what's shown.
+      if (name && sep === '/' && quiet.has(name)) return;
       happened();
       workChanged(repo.git);
       if (name !== undefined && NESTED_GIT.test(name)) {
@@ -336,7 +362,11 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
           if (MODULES.test(name)) {
             if (SUB_GIT_STATE.test(name) && !NOT_STATE.test(name)) notifyWork(undefined);
           } else if (relevant.test(name)) notify();
-          else if (name === 'index') notifyWork(undefined);
+          else if (name === 'index') {
+            // A file in an ignored folder may be tracked now (`git add -f`).
+            quiet.forget();
+            notifyWork(undefined);
+          }
           else if (/^info([\\/]exclude)?$/.test(name)) rescan();
         },
         lost,

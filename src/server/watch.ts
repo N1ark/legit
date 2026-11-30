@@ -32,6 +32,62 @@ export function foldPaths(paths: Iterable<string>, max: number): Set<string> | n
   return set;
 }
 
+/** Paths kept by `KnownIgnored` at most; past that, it starts again. */
+const MAX_KNOWN = 10_000;
+
+/**
+ * Paths git ignores, as found so far (`/`-separated): the outermost ignored folder of each, else the
+ * path itself. Everything in a folder git ignores is ignored and untracked (a folder holding a tracked
+ * file isn't ignored), so a change under one can't change what's uncommitted, and is dropped as it
+ * comes, without asking git again: a build in target/ costs nothing after its first files. Forgotten
+ * whenever what's ignored or tracked may have changed (a .gitignore, info/exclude, the index).
+ */
+export class KnownIgnored {
+  private known = new Set<string>();
+  /** Bumped by `forget`, so what was asked of git before it isn't learnt after. */
+  private era = 0;
+
+  /** `path`, or a folder it's in, is known to be ignored. */
+  has(path: string): boolean {
+    for (let p = path; p; p = p.slice(0, Math.max(0, p.lastIndexOf('/')))) if (this.known.has(p)) return true;
+    return false;
+  }
+
+  forget() {
+    this.known.clear();
+    this.era++;
+  }
+
+  /** What `learn` is told it was asked as of: what git said then is learnt only if nothing was forgotten since. */
+  now() {
+    return this.era;
+  }
+
+  /**
+   * Learn `paths`, which git said are ignored (asked at `era`, from `now`): of each, the outermost
+   * folder `ask` (check-ignore) says is ignored too, else the path itself.
+   */
+  async learn(paths: string[], ask: (paths: string[]) => Promise<Set<string> | null>, era = this.era) {
+    const folders = new Set<string>();
+    for (const p of paths) for (let s = p.indexOf('/'); s > 0; s = p.indexOf('/', s + 1)) folders.add(p.slice(0, s));
+    const asked = [...folders].filter((f) => !this.has(f));
+    const ignoredFolders = asked.length ? await ask(asked) : new Set<string>();
+    if (!ignoredFolders || era !== this.era) return;
+    if (this.known.size + paths.length > MAX_KNOWN) this.known.clear();
+    for (const p of paths) {
+      if (this.has(p)) continue;
+      let top = p;
+      for (let s = p.indexOf('/'); s > 0; s = p.indexOf('/', s + 1)) {
+        if (ignoredFolders.has(p.slice(0, s))) {
+          top = p.slice(0, s);
+          break;
+        }
+      }
+      this.known.add(top);
+    }
+  }
+}
+
 export interface TreeWatch {
   stop(): void;
   /** Look through the tree again for folders to watch (what `skip` says may have changed: a .gitignore). */
