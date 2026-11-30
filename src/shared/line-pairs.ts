@@ -57,12 +57,15 @@ function bag(s: string): Bag | null {
 /** `overlap` of two lines' bags: what each token has in common is the fewer of its counts. */
 function bagOverlap(a: Bag, b: Bag): number {
   const total = a.total + b.total;
-  const [few, many] = a.count.size <= b.count.size ? [a.count, b.count] : [b.count, a.count];
+  const swap = a.count.size > b.count.size;
+  const few = swap ? b.count : a.count;
+  const many = swap ? a.count : b.count;
+  // forEach, not for…of: no [token, count] array made for each entry (called for every pair of lines).
   let common = 0;
-  for (const [t, n] of few) {
+  few.forEach((n, t) => {
     const k = many.get(t);
     if (k) common += Math.min(n, k) * t.length;
-  }
+  });
   return total ? (2 * common) / total : 1;
 }
 
