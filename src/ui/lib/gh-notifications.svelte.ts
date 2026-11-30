@@ -4,7 +4,7 @@
 import { toast } from 'purr';
 import { app } from './app.svelte.ts';
 import { checks } from './gh-checks.svelte.ts';
-import { gh, ghPost, ghRequest, sameData } from './github.svelte.ts';
+import { gh, ghPost, ghRequest, onGhChange, sameData } from './github.svelte.ts';
 import type { GhNotification, GhNotifications } from '../../shared/gh-notifications.ts';
 
 /** The branch a CI notification is about: GitHub titles them "CI workflow run failed for main branch". */
@@ -29,6 +29,11 @@ class Notifications {
     });
     this.loading = run;
     return run;
+  }
+
+  /** The server has a newer list than the one it gave: ask again, once what's under way is in. */
+  changed() {
+    if (gh.ready && this.items) void (this.loading ?? Promise.resolve()).then(() => this.load());
   }
 
   private async fetch(fresh: boolean) {
@@ -117,3 +122,4 @@ class Notifications {
 }
 
 export const notifications = new Notifications();
+onGhChange('notifs', () => notifications.changed());

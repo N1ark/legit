@@ -426,6 +426,58 @@ export function expire(store: Map<string, { at: number }>, ms: number) {
   }
 }
 
+const changeListeners = new Set<(what: string, repo: string | null) => void>();
+
+/** Hear of answers kept by `revalidated` that GitHub has since changed: the route's name, and its repo (`owner/name`; null for the user's own). */
+export function onGithubChange(fn: (what: string, repo: string | null) => void): () => void {
+  changeListeners.add(fn);
+  return () => changeListeners.delete(fn);
+}
+
+/** What `revalidated` keeps of one answer: the last GitHub gave (`has`), when, and the request for a newer one under way. */
+export type Kept<T> = { at: number; has: boolean; value?: T; going?: Promise<T> };
+
+/**
+ * `fn()`'s last result for `key`, given at once, so the page doesn't wait on GitHub for what it already
+ * showed: once it's older than `ms`, GitHub is asked again in the background, and when that brings
+ * something else, `onGithubChange` listeners hear of it (`what`, `repo`) and the page asks again. If it
+ * fails instead, it's dropped (and said too), so the next ask waits for GitHub and gets the error.
+ * Nothing kept yet, kept longer than `max` (the Mac slept), or `fresh`: waits for GitHub's answer.
+ */
+export function revalidated<T>(
+  store: Map<string, Kept<T>>,
+  key: string,
+  opts: { ms: number; max: number; fresh?: boolean; what: string; repo: string | null },
+  fn: () => Promise<T>,
+): Promise<T> {
+  let k = store.get(key);
+  if (!k) store.set(key, (k = { at: 0, has: false }));
+  const kept = k;
+  const ask = (background: boolean) => {
+    const going = fn();
+    kept.going = going;
+    going.then(
+      (v) => {
+        if (store.get(key) !== kept || kept.going !== going) return;
+        const before = kept.has ? JSON.stringify(kept.value) : null;
+        Object.assign(kept, { at: Date.now(), has: true, value: v, going: undefined });
+        if (before !== null && before !== JSON.stringify(v)) for (const l of changeListeners) l(opts.what, opts.repo);
+      },
+      () => {
+        if (store.get(key) !== kept || kept.going !== going) return;
+        store.delete(key);
+        if (background) for (const l of changeListeners) l(opts.what, opts.repo);
+      },
+    );
+    return going;
+  };
+  const age = Date.now() - kept.at;
+  if (opts.fresh) return ask(false);
+  if (!kept.has || age >= opts.max) return kept.going ?? ask(false);
+  if (age >= opts.ms && !kept.going) ask(true).catch(() => {});
+  return Promise.resolve(kept.value as T);
+}
+
 /** `fn()`'s result for `ms`, per key; failures aren't kept, nor those gone stale. */
 export function cached<T>(store: Map<string, { at: number; value: Promise<T> }>, key: string, ms: number, fn: () => Promise<T>): Promise<T> {
   // Keys that are never asked for again (the stack of a branch list since reordered, a pull request

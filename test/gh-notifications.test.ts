@@ -47,7 +47,8 @@ test("GitHub's notification threads, as the panel shows them", () => {
 
 test("pull requests and issues come with their state, asked again once their thread moves", async () => {
   type List = { items: { number: number | null; repo: string; state: string | null; notPlanned: boolean }[] };
-  const list = async () => (await notificationsGet.notifs(null as never, new URLSearchParams())) as List;
+  // Fresh: as GitHub has them now, not as last given (see the revalidation test in gh-cache.test.ts).
+  const list = async () => (await notificationsGet.notifs(null as never, new URLSearchParams({ fresh: '1' }))) as List;
   const state = (l: List, number: number) => l.items.find((n) => n.repo === 'acme/widgets' && n.number === number);
   let l = await list();
   assert.equal(state(l, 14)?.state, 'open');
