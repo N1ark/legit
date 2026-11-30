@@ -290,11 +290,15 @@ export async function remoteFor(git: Git, branch: string | null): Promise<string
 
 const maintaining = new WeakMap<Git, NodeJS.Timeout>();
 
-/** `git maintenance run --auto`, as a fetch runs it, a moment after the fetches asked together are over. */
+/**
+ * `git maintenance run --auto`, as a fetch runs it, a moment after the fetches asked together are over:
+ * all of them (each remote's), not just the first done, which it would only slow down.
+ */
 function maintainSoon(git: Git) {
   clearTimeout(maintaining.get(git));
   const timer = setTimeout(() => {
     maintaining.delete(git);
+    if ([...fetches.keys()].some((k) => k.startsWith(`${git.root}\0`))) return maintainSoon(git);
     void git.run(['maintenance', 'run', '--auto', '--quiet'], { allowFail: true, timeout: 600_000 }).catch(() => {});
   }, 1000);
   timer.unref();

@@ -267,7 +267,7 @@ export class Repo {
       this.applies(stacks.undo.at(-1), 'after', head),
       this.applies(stacks.redo.at(-1), 'before', head),
       basing,
-      branch ? Promise.all([refs, basing]).then(([[view, remotes], b]) => upstreamBase(this.git, head, b, remoteOf(view, remotes.names), view.remotes)) : null,
+      branch ? refs.then(([view, remotes]) => upstreamBase(this.git, head, basing, remoteOf(view, remotes.names), view.remotes)) : null,
       head ? refs.then(([view]) => this.listing(head, view)) : [],
       Promise.all([refs, pushing]).then(([[, r], p]) => issueRepo(r.urls, p?.remote)),
     ]);

@@ -3,8 +3,7 @@
 // extensions, e.g. `ullbc`), or a folder with a compiled grammar (`*.wasm`, from
 // `tree-sitter build --wasm`) and its `highlights.scm`.
 
-import { existsSync } from 'node:fs';
-import { readFile, readdir } from 'node:fs/promises';
+import { access, readFile, readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { globMatcher, normalize } from './generated.ts';
@@ -30,42 +29,62 @@ const zedExtensions = () =>
     : join(process.env.XDG_DATA_HOME || join(homedir(), '.local/share'), 'zed/extensions/installed');
 
 const list = (dir: string) => readdir(dir).catch(() => [] as string[]);
+const exists = (f: string) => access(f).then(() => true, () => false);
 const field = (toml: string, key: string) => new RegExp(`^${key}\\s*=\\s*"([^"]*)"`, 'm').exec(toml)?.[1];
+
+interface ZedFound extends ZedGrammar {
+  wasm: string;
+  highlights: string;
+}
+
+/** The last look through Zed's extensions, and what it was of (each folder's change time). */
+let zedSeen: { key: string; found: Promise<ZedFound[]> } | null = null;
+
+/**
+ * The grammars in Zed's installed extensions that come with highlights: looked through all at once
+ * (a few hundred small files, read one after another, take seconds on a busy machine), and kept until
+ * an extension is added, removed or updated (each changes its folder, or the folder of them all).
+ */
+async function zedFound(): Promise<ZedFound[]> {
+  const root = zedExtensions();
+  const exts = await list(root);
+  const times = await Promise.all([root, ...exts.map((e) => join(root, e))].map((d) => stat(d).then((s) => s.mtimeMs, () => 0)));
+  const key = `${root}\0${exts.join('\0')}\0${times.join(' ')}`;
+  if (zedSeen?.key === key) return zedSeen.found;
+  const found = Promise.all(
+    exts.map(async (ext) => {
+      const dir = join(root, ext);
+      const langs = await list(join(dir, 'languages'));
+      return Promise.all(
+        langs.map(async (lang): Promise<ZedFound | null> => {
+          const toml = await readFile(join(dir, 'languages', lang, 'config.toml'), 'utf8').catch(() => '');
+          const grammar = field(toml, 'grammar');
+          if (!grammar) return null;
+          const wasm = join(dir, 'grammars', `${grammar}.wasm`);
+          const highlights = join(dir, 'languages', lang, 'highlights.scm');
+          if (!(await exists(wasm)) || !(await exists(highlights))) return null;
+          const suffixes = /^path_suffixes\s*=\s*\[([^\]]*)\]/m.exec(toml)?.[1].match(/"[^"]*"/g)?.map((x) => x.slice(1, -1)) ?? [];
+          return { grammar, language: field(toml, 'name') ?? grammar, suffixes, wasm, highlights };
+        }),
+      );
+    }),
+  ).then((all) => all.flat().filter((g): g is ZedFound => !!g));
+  zedSeen = { key, found };
+  return found;
+}
 
 /** Every grammar in Zed's installed extensions that comes with highlights, for the settings page. */
 export async function zedGrammars(): Promise<ZedGrammar[]> {
-  const root = zedExtensions();
-  const out: ZedGrammar[] = [];
-  for (const ext of await list(root)) {
-    const dir = join(root, ext);
-    for (const lang of await list(join(dir, 'languages'))) {
-      const toml = await readFile(join(dir, 'languages', lang, 'config.toml'), 'utf8').catch(() => '');
-      const grammar = field(toml, 'grammar');
-      if (!grammar || !existsSync(join(dir, 'grammars', `${grammar}.wasm`))) continue;
-      if (!existsSync(join(dir, 'languages', lang, 'highlights.scm'))) continue;
-      const suffixes = /^path_suffixes\s*=\s*\[([^\]]*)\]/m.exec(toml)?.[1].match(/"[^"]*"/g)?.map((x) => x.slice(1, -1)) ?? [];
-      out.push({ grammar, language: field(toml, 'name') ?? grammar, suffixes });
-    }
-  }
-  return out.sort((a, b) => a.language.localeCompare(b.language));
+  return (await zedFound())
+    .map(({ grammar, language, suffixes }) => ({ grammar, language, suffixes }))
+    .sort((a, b) => a.language.localeCompare(b.language));
 }
 
 /** A grammar in Zed's installed extensions, by grammar name or language name. */
 async function fromZed(name: string): Promise<{ wasm: string; highlights: string } | null> {
-  const root = zedExtensions();
   const want = name.toLowerCase();
-  for (const ext of await list(root)) {
-    const dir = join(root, ext);
-    for (const lang of await list(join(dir, 'languages'))) {
-      const toml = await readFile(join(dir, 'languages', lang, 'config.toml'), 'utf8').catch(() => '');
-      const grammar = field(toml, 'grammar');
-      if (!grammar || (grammar.toLowerCase() !== want && field(toml, 'name')?.toLowerCase() !== want)) continue;
-      const wasm = join(dir, 'grammars', `${grammar}.wasm`);
-      const highlights = join(dir, 'languages', lang, 'highlights.scm');
-      if (existsSync(wasm) && existsSync(highlights)) return { wasm, highlights };
-    }
-  }
-  return null;
+  const g = (await zedFound()).find((g) => g.grammar.toLowerCase() === want || g.language.toLowerCase() === want);
+  return g ? { wasm: g.wasm, highlights: g.highlights } : null;
 }
 
 /** A folder with a compiled grammar and its highlights query (a grammar's repo, or a Zed extension). */

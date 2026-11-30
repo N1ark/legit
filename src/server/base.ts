@@ -57,10 +57,11 @@ export const UPSTREAM = 'upstream';
 /**
  * The `upstream` remote's default branch (e.g. upstream/main), when the current branch doesn't sync
  * with that remote and it has commits both HEAD and `base` lack: what "Rebase on main" would miss,
- * on a fork. Null otherwise. `refs`: every remote-tracking ref (refname → sha).
+ * on a fork. Null otherwise. `refs`: every remote-tracking ref (refname → sha). `base` is waited for
+ * only once it's needed, so working it out and counting what HEAD lacks go on at once.
  */
 export async function upstreamBase(
-  git: Git, head: string | null, base: BaseBranch | null, remote: string | null, refs: Map<string, string>,
+  git: Git, head: string | null, base: BaseBranch | null | Promise<BaseBranch | null>, remote: string | null, refs: Map<string, string>,
 ): Promise<BaseBranch | null> {
   if (!head || remote === UPSTREAM) return null;
   const prefix = `refs/remotes/${UPSTREAM}/`;
@@ -72,8 +73,10 @@ export async function upstreamBase(
   const count = (not: string) => git.memo(`behind ${sha} ${not}`, async () => Number(await git.text(['rev-list', '--count', sha, '--not', not])));
   const behind = await count(head);
   if (!behind) return null;
-  if (base) {
-    const at = await git.text(['rev-parse', '-q', '--verify', `${base.name}^{commit}`], { allowFail: true });
+  const b = await base;
+  if (b) {
+    // As baseBranch read it: a local branch, else a remote-tracking one (no git needed for either, mostly).
+    const at = (await git.resolve(`refs/heads/${b.name}`)) ?? refs.get(`refs/remotes/${b.name}`);
     if (at && !(await count(at))) return null;
   }
   return { name: `${UPSTREAM}/${name}`, behind };

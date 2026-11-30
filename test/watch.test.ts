@@ -113,6 +113,53 @@ test('a build in a nested ignored folder, even one inside another, is learnt as 
   }
 });
 
+test('on a busy machine (each git slow), a build in an ignored folder has git asked one at a time, and staging meanwhile asks nothing more', async () => {
+  mkdirSync(join(t.dir, 'src'), { recursive: true });
+  t.commit('one', { 'src/a': '1\n', '.gitignore': 'target/\n' });
+  const repo = await Repo.open(t.dir);
+  let running = 0;
+  let most = 0;
+  let asked = 0;
+  const run = repo.git.run.bind(repo.git);
+  repo.git.run = async (args, opts) => {
+    if (args[0] !== 'check-ignore') return run(args, opts);
+    asked++;
+    most = Math.max(most, ++running);
+    try {
+      await sleep(700);
+      return await run(args, opts);
+    } finally {
+      running--;
+    }
+  };
+  const s = await serve(repo, { port: 0, dist: t.tmp() });
+  const res = await fetch(new URL('/api/events', s.url));
+  try {
+    await sleep(300);
+    let n = 0;
+    const build = setInterval(() => {
+      for (let i = 0; i < 100; i++, n++) {
+        mkdirSync(join(t.dir, `target/debug/c${n % 5}`), { recursive: true });
+        t.write(`target/debug/c${n % 5}/f${n}.o`, String(n));
+      }
+    }, 100);
+    await sleep(1500);
+    const learnt = asked;
+    t.write('src/a', '2\n');
+    t.git('add', 'src/a');
+    await sleep(1500);
+    clearInterval(build);
+    await sleep(800);
+    assert.equal(most, 1, 'never more than one at once');
+    assert.ok(learnt >= 1 && learnt <= 2, `git asked ${learnt} times to learn target/ is ignored`);
+    // src/a's own change is asked about (once), target/ isn't again.
+    assert.ok(asked - learnt <= 1, `git asked ${asked - learnt} more times after staging`);
+  } finally {
+    await res.body?.cancel();
+    s.close();
+  }
+});
+
 test('a folder said to change, with nothing shown in it changed, tells the page once, not each time', { skip: process.platform !== 'darwin' }, async () => {
   mkdirSync(join(t.dir, 'charon'));
   t.commit('one', { 'charon/a': 'a\n' });

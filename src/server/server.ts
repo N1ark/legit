@@ -263,14 +263,28 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       const sample = path ?? [...changed][0];
       log(`Files keep changing${sample ? ` (${sample}, …)` : ''}: uncommitted changes are looked at again every 2s until they settle`);
     }
-    workTimer = setTimeout(async () => {
-      workTimer = undefined;
-      workAt = Date.now();
-      const [paths, any] = [[...changed], anyChange];
-      [changed, anyChange] = [new Set(), false];
-      if (!clients.size || isGone()) return;
+    workTimer = setTimeout(look, workDelay);
+  };
+  // One look at a time: on a machine a build keeps busy, a look's gits can take longer than the wait
+  // between looks, and looks started over one another only slow each other down. Changes that come
+  // meanwhile are looked at once it's over.
+  let looking = false;
+  let lookAgain = false;
+  const look = async () => {
+    workTimer = undefined;
+    if (looking) return void (lookAgain = true);
+    workAt = Date.now();
+    const [paths, any] = [[...changed], anyChange];
+    [changed, anyChange] = [new Set(), false];
+    if (!clients.size || isGone()) return;
+    looking = true;
+    try {
       if ((any || !(await nothingShownChanged(paths))) && !gone) for (const c of clients) c.write('data: work\n\n');
-    }, workDelay);
+    } finally {
+      looking = false;
+      if (lookAgain && !workTimer) workTimer = setTimeout(look, workDelay);
+      lookAgain = false;
+    }
   };
   /** Paths (and the folders above them) git ignores: changes in them are dropped as they come. */
   const quiet = new KnownIgnored();
@@ -284,11 +298,16 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
    */
   const nothingShownChanged = async (paths: string[]): Promise<boolean> => {
     if (!paths.length) return true;
+    // Learnt ignored since they came (while another look asked).
+    paths = paths.filter((p) => !quiet.has(p));
+    if (!paths.length) return true;
     const era = quiet.now();
-    const set = await ignored(repo.git, paths);
+    // The folders they're in are asked about by the same git, to learn which hold nothing that counts.
+    const folders = quiet.folders(paths);
+    const set = await ignored(repo.git, [...paths, ...folders]);
     if (!set) return false;
     const rest = paths.filter((p) => !set.has(p));
-    void quiet.learn(paths.filter((p) => set.has(p)), (ps) => ignored(repo.git, ps), era);
+    quiet.learn(paths.filter((p) => set.has(p)), set, era);
     if (!rest.length) return true;
     if (rest.length > 10) return false;
     const states = await Promise.all(
@@ -366,7 +385,10 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
           } else if (relevant.test(name)) notify();
           else if (name === 'index') {
             // A file in an ignored folder may be tracked now (`git add -f`).
-            quiet.forget();
+            void repo.git.indexEntries().then(
+              (es) => (es ? quiet.keepUntracked(es.map((e) => e.path)) : quiet.forget()),
+              () => quiet.forget(),
+            );
             notifyWork(undefined);
           }
           else if (/^info([\\/]exclude)?$/.test(name)) rescan();

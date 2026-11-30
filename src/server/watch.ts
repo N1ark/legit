@@ -40,11 +40,12 @@ const MAX_KNOWN = 10_000;
  * path itself. Everything in a folder git ignores is ignored and untracked (a folder holding a tracked
  * file isn't ignored), so a change under one can't change what's uncommitted, and is dropped as it
  * comes, without asking git again: a build in target/ costs nothing after its first files. Forgotten
- * whenever what's ignored or tracked may have changed (a .gitignore, info/exclude, the index).
+ * whenever what's ignored may have changed (a .gitignore, info/exclude); when the index changes, only
+ * what now holds a tracked file is (see `keepUntracked`).
  */
 export class KnownIgnored {
   private known = new Set<string>();
-  /** Bumped by `forget`, so what was asked of git before it isn't learnt after. */
+  /** Bumped by `forget` and `keepUntracked`, so what was asked of git before isn't learnt after. */
   private era = 0;
 
   /** `path`, or a folder it's in, is known to be ignored. */
@@ -63,16 +64,19 @@ export class KnownIgnored {
     return this.era;
   }
 
-  /**
-   * Learn `paths`, which git said are ignored (asked at `era`, from `now`): of each, the outermost
-   * folder `ask` (check-ignore) says is ignored too, else the path itself.
-   */
-  async learn(paths: string[], ask: (paths: string[]) => Promise<Set<string> | null>, era = this.era) {
+  /** The folders `paths` are in, at any depth, not known to be ignored: what to ask git about along with them (see `learn`). */
+  folders(paths: string[]): string[] {
     const folders = new Set<string>();
     for (const p of paths) for (let s = p.indexOf('/'); s > 0; s = p.indexOf('/', s + 1)) folders.add(p.slice(0, s));
-    const asked = [...folders].filter((f) => !this.has(f));
-    const ignoredFolders = asked.length ? await ask(asked) : new Set<string>();
-    if (!ignoredFolders || era !== this.era) return;
+    return [...folders].filter((f) => !this.has(f));
+  }
+
+  /**
+   * Learn `paths`, which git said are ignored (asked at `era`, from `now`): of each, the outermost
+   * folder git said is ignored too (`ignoredFolders`, as asked for with `folders`), else the path itself.
+   */
+  learn(paths: string[], ignoredFolders: Set<string>, era: number) {
+    if (era !== this.era) return;
     if (this.known.size + paths.length > MAX_KNOWN) this.known.clear();
     for (const p of paths) {
       if (this.has(p)) continue;
@@ -84,6 +88,31 @@ export class KnownIgnored {
         }
       }
       this.known.add(top);
+    }
+  }
+
+  /**
+   * The index changed: what's known stays known, but for what now holds (or is) a tracked file
+   * (`git add -f`): `tracked` are the index's paths, sorted, as byte strings (latin1). What was being
+   * asked of git when it changed isn't learnt.
+   */
+  keepUntracked(tracked: string[]) {
+    this.era++;
+    const latin1 = (p: string) => Buffer.from(p, 'utf8').toString('latin1');
+    // The first index path at or after `p`.
+    const at = (p: string) => {
+      let [lo, hi] = [0, tracked.length];
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (tracked[mid] < p) lo = mid + 1;
+        else hi = mid;
+      }
+      return tracked[lo];
+    };
+    for (const k of this.known) {
+      const p = latin1(k);
+      // Whatever's in folder `p` sorts from `p/` on, before anything else that does.
+      if (at(p) === p || at(`${p}/`)?.startsWith(`${p}/`)) this.known.delete(k);
     }
   }
 }
