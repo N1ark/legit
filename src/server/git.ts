@@ -574,7 +574,59 @@ export class Git {
    * Those asked about the same base together (the state asks how far the upstream, the default branch and
    * upstream's are from HEAD, at once) are counted by one git, for-each-ref's ahead-behind, a process instead of several.
    */
-  apart(ref: string, sha: string, base: string): Promise<Apart> {
+  async apart(ref: string, sha: string, base: string): Promise<Apart> {
+    const stamp = await this.historyStamp();
+    const key = (b: string) => `${sha} ${b}${stamp}`;
+    let got = this.aparts.get(key(base));
+    // HEAD rewritten by legit since it was counted against the old one: worked out from that (see `rewrote`).
+    const r = this.rewrites.get(base);
+    const old = r && !got && this.aparts.get(key(r.from));
+    if (old) {
+      // The replaced commits `sha` has: the oldest of them, those under the first `old.behind` of the old HEAD's.
+      const had = Math.max(0, r.replaced - old.behind);
+      got = { ahead: old.ahead + had, behind: old.behind - r.replaced + had + r.added.length };
+    }
+    got ??= await this.apartCounted(ref, sha, base);
+    if (this.aparts.size >= 1000) this.aparts.delete(this.aparts.keys().next().value!);
+    this.aparts.set(key(base), got);
+    return got;
+  }
+
+  /** How far commits are from others (see `apart`), as counted or worked out, by `<sha> <base>` and the history stamp. */
+  private aparts = new Map<string, Apart>();
+  /**
+   * HEADs legit made by rewriting the one before (see `rewrote`): the commit replaced, how many of its newest
+   * first-parent commits were replaced, and the new commits that replaced them, newest first.
+   */
+  private rewrites = new Map<string, { from: string; replaced: number; added: string[] }>();
+
+  /**
+   * HEAD went from `from` to `to` by replacing `from`'s `replaced` newest first-parent commits (none a merge) by the
+   * new commits `added` (newest first; none of them had existed), on the same parent. How far `to` is from any
+   * commit then follows from how far `from` was, with no git asked: of the commits only `from` had, it has the
+   * new ones instead; and the replaced ones a ref had (pushed ones, the upstream's) are now its alone.
+   */
+  rewrote(from: string, to: string, replaced: number, added: string[]) {
+    if (this.rewrites.size >= 100) this.rewrites.delete(this.rewrites.keys().next().value!);
+    this.rewrites.set(to, { from, replaced, added });
+  }
+
+  /** How far `sha` is from `base` (see `apart`), if that's known: never counts it. */
+  async apartKnown(sha: string, base: string): Promise<Apart | undefined> {
+    return this.aparts.get(`${sha} ${base}${await this.historyStamp()}`);
+  }
+
+  /** How `to` was made from the HEAD before it, if legit rewrote that (see `rewrote`). */
+  rewriteOf(to: string): { from: string; replaced: number; added: string[] } | undefined {
+    return this.rewrites.get(to);
+  }
+
+  /** The kept result of `memo(key, …)`, if there's one: never works it out. */
+  async memoKept<T>(key: string, list = false): Promise<T | undefined> {
+    return (list ? this.lists : this.memos).get(key + (await this.historyStamp())) as Promise<T> | undefined;
+  }
+
+  private apartCounted(ref: string, sha: string, base: string): Promise<Apart> {
     if (this.noAheadBehind || !ref.startsWith('refs/')) return this.apartAlone(sha, base);
     return new Promise((done) => {
       const waiting = this.apartWaiting.get(base);

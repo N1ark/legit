@@ -143,3 +143,47 @@ test('how far the upstream, the default branch and upstream\'s are from HEAD: co
   const [moved] = await counted(() => git.apart('refs/remotes/origin/topic', shas[0], head));
   assert.deepEqual(moved, want[0]);
 });
+
+test('after an edit, a drop or an edit below where the branch left main, the counts and pushed commits are worked out without git, and are what git says', async () => {
+  const c1 = t.commit('c1', { a: '1\n2\n3\n' });
+  t.commit('c2', { b: '1\n2\n3\n' });
+  t.commit('c3', { c: '1\n' });
+  t.git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  t.git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+  t.git('update-ref', 'refs/remotes/upstream/main', t.commit('u', { u: '1\n' }));
+  t.git('checkout', '-q', '-b', 'topic', `${c1}`);
+  for (let i = 1; i <= 5; i++) t.commit(`t${i}`, { [`t${i}`]: '1\n2\n3\n' });
+  t.git('update-ref', 'refs/remotes/origin/topic', 'HEAD~2');
+  t.git('remote', 'add', 'origin', '/nowhere/origin');
+  t.git('remote', 'add', 'upstream', '/nowhere/upstream');
+  t.git('config', 'branch.topic.remote', 'origin');
+  t.git('config', 'branch.topic.merge', 'refs/heads/topic');
+  t.git('branch', '-q', '-D', 'main');
+  const repo = await Repo.open(t.dir);
+  await repo.state();
+  const git = (...args: string[]) => t.git(...args);
+  const check = async (op: () => Promise<unknown>, what: string) => {
+    const [, gits] = await counted(op);
+    assert.equal(gits.get('for-each-ref'), undefined, `${what}: counted by git`);
+    // At most one rev-list: git reading the new commits back (Repo.verify), when there are new ones.
+    assert.ok((gits.get('rev-list') ?? 0) <= 1, `${what}: ${[...gits].join(' ')}`);
+    const s = await repo.state();
+    const [ahead, behind] = git('rev-list', '--left-right', '--count', 'HEAD...origin/topic').split(/\s+/).map(Number);
+    assert.deepEqual([s.push?.ahead, s.push?.behind], [ahead, behind], `${what}: upstream`);
+    assert.equal(s.base?.behind, Number(git('rev-list', '--count', 'origin/main', '--not', 'HEAD')), `${what}: main`);
+    const upBehind = Number(git('rev-list', '--count', 'upstream/main', '--not', 'HEAD'));
+    const upOnly = Number(git('rev-list', '--count', 'upstream/main', '--not', 'origin/main'));
+    assert.equal(s.upstreamBase?.behind ?? 0, upBehind && upOnly && upBehind, `${what}: upstream's main`);
+    const unpushed = new Set(git('rev-list', 'HEAD', '--not', '--remotes').split('\n').filter(Boolean));
+    for (const c of s.commits) assert.equal(c.pushed, !unpushed.has(c.sha), `${what}: ${c.subject} pushed`);
+  };
+  const shaOf = async (subject: string) => (await repo.state()).commits.find((c) => c.subject === subject)!.sha;
+  const edit = async (subject: string, file: string, text: string) =>
+    repo.editLine({ sha: await shaOf(subject), path: file, line: 2, text });
+  await check(() => edit('t5', 't5', 'x'), 'an unpushed commit edited');
+  await check(() => edit('t2', 't2', 'y'), 'a pushed commit edited');
+  await check(() => edit('t4', 't4', 'z'), 'edited again');
+  await check(async () => repo.drop({ shas: [await shaOf('t5')] }), 'the newest dropped');
+  await check(async () => repo.drop({ shas: [await shaOf('t3')] }), 'one in the middle dropped');
+  await check(() => edit('c1', 'a', 'w'), "a commit main has edited");
+});

@@ -417,9 +417,21 @@ export class Repo {
    */
   private unpushed(sha: string, n: number, view: Pick<RefView, 'remotes' | 'fingerprint'>): Promise<string[]> {
     if (!view.remotes.size) return this.git.firstParent(sha, n);
+    const key = (s: string) => `unpushed ${s} ${n} ${view.fingerprint}`;
     return this.git.memo(
-      `unpushed ${sha} ${n} ${view.fingerprint}`,
-      async () => (await this.git.text(['rev-list', '--first-parent', `--max-count=${n}`, sha, '--not', '--remotes'])).split('\n').filter(Boolean),
+      key(sha),
+      async () => {
+        // HEAD rewritten by legit from one whose list is known, with the remotes where they were: its new commits
+        // are on no remote, and under them it's the old list without the commits replaced (none, if one was pushed).
+        const r = this.git.rewriteOf(sha);
+        const old = r && (await this.git.memoKept<string[]>(key(r.from), true)?.catch(() => undefined));
+        if (r && old) {
+          const under = old.length >= r.replaced ? old.slice(r.replaced) : [];
+          // A list cut at `n` may lack some of what's under, if fewer commits came than went.
+          if (old.length < n || r.added.length >= r.replaced) return [...r.added, ...under].slice(0, n);
+        }
+        return (await this.git.text(['rev-list', '--first-parent', `--max-count=${n}`, sha, '--not', '--remotes'])).split('\n').filter(Boolean);
+      },
       true,
     );
   }
@@ -737,6 +749,11 @@ export class Repo {
     }
     await this.verify(base, tip, out);
     await this.moveHead(chain[0].sha, tip, label);
+    // Of the commits replayed, the oldest may have come out the same (nothing under them changed): those weren't replaced.
+    const oldest = items.toReversed();
+    let kept = 0;
+    while (kept < out.length && out[kept] === oldest[kept].src.sha) kept++;
+    if (tip !== chain[0].sha) this.git.rewrote(chain[0].sha, tip, k + 1 - kept, out.slice(kept).reverse());
     await this.record({ label, before: chain[0].sha, after: tip });
     this.sameDiffs(same);
     return out.reverse();
@@ -1225,6 +1242,7 @@ export class Repo {
         if (!chain[k].parents[0]) throw new GitError("Can't drop every commit of the branch.");
         const base = chain[k].parents[0];
         await this.moveHead(chain[0].sha, base, 'drop');
+        this.git.rewrote(chain[0].sha, base, k + 1, []);
         await this.record({ label: 'drop', before: chain[0].sha, after: base });
         return this.result(await this.state(), [], []);
       }
@@ -1575,7 +1593,7 @@ export class Repo {
         return [a.behind, a.ahead];
       });
       // Asked only when the counts say it's needed (they've diverged): one git fewer otherwise, which counts on a busy machine.
-      const rewritten = ahead > 0 && behind > 0 && (await this.hadTip(branch, tip));
+      const rewritten = ahead > 0 && behind > 0 && (await this.hadTip(branch, tip, sha));
       return { remote, branch: remoteRef.replace(/^refs\/heads\//, ''), publish: false, ahead, behind, rewritten, tip };
     }
     // An upstream that isn't on the remote (yet, or any more) is where publishing goes.
@@ -1598,7 +1616,11 @@ export class Repo {
    * diverged upstream was, the branch was rewritten after pushing; when it wasn't, the remote
    * has new commits. The same test git's --force-if-includes makes. Kept while the reflog is unchanged.
    */
-  private async hadTip(branch: string, tip: string): Promise<boolean> {
+  private async hadTip(branch: string, tip: string, head?: string): Promise<boolean> {
+    // HEAD rewritten by legit from a commit that had `tip` (or rewritten from one that was, and so on): the branch was there.
+    for (let at = head && this.git.rewriteOf(head), n = 0; at && n < 100; at = this.git.rewriteOf(at.from), n++) {
+      if ((await this.git.apartKnown(tip, at.from))?.ahead === 0) return true;
+    }
     const ref = `refs/heads/${branch}`;
     const text = await this.git.reflogText(ref);
     // Entries are only ever added to the end (a rewrite of the file, an expiry, makes it another): what an entry
