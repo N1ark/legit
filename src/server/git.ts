@@ -11,6 +11,7 @@ import { availableParallelism, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { noteGit, notePart, subcommand } from './profile.ts';
+import { ReadCache, readInputs } from './readcache.ts';
 
 export class GitError extends Error {
   /** Lets the UI offer a way out, e.g. 'not-integrated' for a force push it can retry. */
@@ -43,6 +44,8 @@ export interface RunOpts {
   onOut?: (chunk: Buffer) => void;
   /** Aborting kills git (or keeps it from starting): it then resolves, with code -1 and what it wrote so far. */
   signal?: AbortSignal;
+  /** Ask git itself, never an answer kept from before (see `Git.run`): reading back what was just written. */
+  fresh?: boolean;
 }
 
 /** A failed git's error, saying plainly when another git holds a lock, or the folder it ran in is gone. */
@@ -327,6 +330,7 @@ export class Git {
   private memos = new Map<string, Promise<unknown>>();
   private lists = new Map<string, Promise<unknown>>();
   private reader: ObjectReader;
+  private reads: ReadCache;
 
   private constructor(root: string, gitDir: string, commonDir: string, objectsDir: string, hashAlgo: string) {
     this.root = root;
@@ -340,6 +344,7 @@ export class Git {
         : '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
     this.reftable = existsSync(join(commonDir, 'reftable'));
     this.reader = new ObjectReader(root);
+    this.reads = new ReadCache(root, gitDir, commonDir);
   }
 
   static async open(path: string): Promise<Git> {
@@ -359,8 +364,20 @@ export class Git {
     return new Git(root, gitDir, commonDir, objects, algo);
   }
 
-  run(args: string[], opts?: RunOpts) {
-    return run(this.root, args, opts);
+  /**
+   * Run git in the repository. A read whose answer depends only on config, refs or the index's
+   * entries (see readcache.ts) is answered as it last was when none of those changed since.
+   */
+  run(args: string[], opts: RunOpts = {}): Promise<RunResult> {
+    // GIT_OPTIONAL_LOCKS changes nothing these reads say (none takes a lock).
+    const plainEnv = !opts.env || Object.keys(opts.env).every((k) => k === 'GIT_OPTIONAL_LOCKS');
+    const plain = opts.input === undefined && plainEnv && !opts.timeout && !opts.onErr && !opts.onOut && !opts.signal && !opts.fresh;
+    const inputs = plain ? readInputs(args) : null;
+    if (!inputs) return run(this.root, args, opts);
+    return this.reads.read(args, inputs, () => run(this.root, args, { allowFail: true })).then((r) => {
+      if (r.code !== 0 && !opts.allowFail) throw gitFailure(this.root, args, r.err, r.code);
+      return r;
+    });
   }
 
   /** Run git and return trimmed utf8 stdout. */

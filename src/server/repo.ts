@@ -733,7 +733,7 @@ export class Repo {
   async verify(base: string | null, tip: string, oldestFirst: string[]) {
     const args = ['rev-list', '--first-parent', '--no-commit-header', '--format=%H %T %P', tip];
     if (base) args.push('--not', base);
-    const listed = (await this.git.text(args)).split('\n').reverse();
+    const listed = (await this.git.text(args, { fresh: true })).split('\n').reverse();
     let parent = base ?? '';
     const ok =
       listed.length === oldestFirst.length &&
