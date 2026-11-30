@@ -33,6 +33,12 @@ test('remote-tracking refs are listed again only once they may have changed', as
     if (args[0] === 'for-each-ref' && args.includes('refs/remotes/')) listed++;
     return text(args, opts);
   };
+  // Read from their files (no git), but listed all the same.
+  const under = repo.git.refsUnder.bind(repo.git);
+  repo.git.refsUnder = (prefix) => {
+    if (prefix === 'refs/remotes/') listed++;
+    return under(prefix);
+  };
   const ahead = async () => (await repo.state()).push?.ahead;
 
   age(10);

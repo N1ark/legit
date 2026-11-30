@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Git, MAX_RUNNING, type RunOpts, run } from '../src/server/git.ts';
@@ -66,6 +66,31 @@ test("reads run git directly, past macOS's /usr/bin/git stub; what may run a hoo
   t.write('f', '3\n');
   await run(t.dir, ['commit', '-qam', 'from legit'], { env });
   assert.equal(readFileSync(seen, 'utf8'), terminal);
+});
+
+test('what may run only a hook runs git directly while there is no hook; once there is, the PATH\'s git, as a terminal would', async () => {
+  // Without the user's config (which may set core.hooksPath).
+  Object.assign(process.env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
+  t.commit('one', { f: '1\n' });
+  const git = await Git.open(t.dir);
+  await run(t.dir, ['rev-parse', 'HEAD']);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(await git.hookless(), true);
+  await git.run(['update-ref', 'refs/heads/a', 'HEAD']);
+  assert.equal(t.git('rev-parse', 'a'), t.git('rev-parse', 'HEAD'));
+  const seen = join(t.dir, '.git', 'seen');
+  const hook = join(t.dir, '.git', 'hooks', 'reference-transaction');
+  writeFileSync(hook, `#!/bin/sh\ncat > /dev/null\nenv | grep -E '^(SDKROOT|CPATH|LIBRARY_PATH)=' | sort > '${seen}'\n`, { mode: 0o755 });
+  assert.equal(await git.hookless(), false);
+  t.git('update-ref', 'refs/heads/b', 'HEAD');
+  const terminal = readFileSync(seen, 'utf8');
+  rmSync(seen);
+  await git.run(['update-ref', 'refs/heads/c', 'HEAD']);
+  assert.equal(readFileSync(seen, 'utf8'), terminal);
+  rmSync(hook);
+  assert.equal(await git.hookless(), true);
+  t.git('config', 'core.hooksPath', t.tmp('legit-hooks-'));
+  assert.equal(await git.hookless(), false, 'hooks elsewhere');
 });
 
 test('many objects written together go into one pack that git reads; a few are written loose', async () => {

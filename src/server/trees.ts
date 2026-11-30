@@ -27,7 +27,7 @@ const byKey = (a: Entry, b: Entry) => {
 };
 
 /** A tree object's entries, or null when it isn't as git writes one (modes, order, names). */
-function parseTree(data: Buffer, hashBytes: number): Entry[] | null {
+export function parseTree(data: Buffer, hashBytes: number): Entry[] | null {
   const out: Entry[] = [];
   let pos = 0;
   while (pos < data.length) {

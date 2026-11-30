@@ -48,11 +48,14 @@ export async function done(repo: Repo, message: string, focus: string[] = [], re
 // ---- state ----
 
 /** The fetch time and any merge/rebase/cherry-pick/revert in progress, for RepoState. */
-/** `unmerged`: whether any file is conflicted, if already known (null: it isn't). */
-export async function syncState(repo: Repo, unmerged?: Promise<boolean | null>): Promise<Pick<RepoState, 'fetchedAt' | 'conflict'>> {
-  const [fetchedAt, conflict] = await Promise.all([lastFetch(repo.git), conflictState(repo.git, unmerged)]);
+/** `status`: what status says (see work.ts), if it's being asked: whether any file is conflicted, and which differ from the index. */
+export async function syncState(repo: Repo, status?: Promise<Status>): Promise<Pick<RepoState, 'fetchedAt' | 'conflict'>> {
+  const [fetchedAt, conflict] = await Promise.all([lastFetch(repo.git), conflictState(repo.git, status)]);
   return { fetchedAt, conflict };
 }
+
+/** Of `workCounts`: whether any file is conflicted, the tracked files that differ from the index, and those staged (null: status couldn't say). */
+type Status = { unmerged: boolean | null; changed: string[] | null; staged: string[] | null };
 
 /** FETCH_HEAD is rewritten by every fetch, whoever runs it. */
 async function lastFetch(git: Git): Promise<number | null> {
@@ -185,15 +188,26 @@ async function inspect(git: Git, path: string): Promise<Pick<ConflictFile, 'exis
   }
 }
 
-async function conflictState(git: Git, conflicted?: Promise<boolean | null>): Promise<Conflict | null> {
+async function conflictState(git: Git, status?: Promise<Status>): Promise<Conflict | null> {
   // Nothing in progress and no file conflicted: there's no conflict, without asking git again.
-  if (!inProgress(git) && conflicted && (await conflicted) === false) return null;
+  if (!inProgress(git) && status && (await status).unmerged === false) return null;
   const { stages: unmerged, links } = await unmergedEntries(git);
   const kind = inProgress(git) ?? (unmerged.size ? 'stash' : null);
   if (!kind) return null;
+  // A rebase's files changed since they were staged: from the status being asked anyway, else from git; alongside the rest.
+  const changing =
+    kind !== 'rebase'
+      ? null
+      : (status ?? Promise.resolve(null)).then(async (s) => (s?.changed ? s.changed.filter((p) => !unmerged.has(p)) : unstagedPaths(git, unmerged)));
+  changing?.catch(() => {});
+  const editing = kind === 'rebase' && !unmerged.size ? editStop(git) : null;
+  editing?.catch(() => {});
+  // What's staged: from the status too, when there is one.
   const [title, staged, note] = await Promise.all([
     describe(git, kind),
-    git.run(['diff-index', '--cached', '--name-only', '-z', 'HEAD'], { env: NO_LOCKS, allowFail: true }),
+    (status ?? Promise.resolve(null)).then(
+      async (s) => s?.staged ?? (await git.run(['diff-index', '--cached', '--name-only', '-z', 'HEAD'], { env: NO_LOCKS, allowFail: true })).out.toString('latin1').split('\0'),
+    ),
     kind === 'stash' ? readStashNote(git) : null,
   ]);
   const files: ConflictFile[] = await Promise.all(
@@ -215,11 +229,11 @@ async function conflictState(git: Git, conflicted?: Promise<boolean | null>): Pr
   );
   // A stash's: only its own files, not the other changes staged before it was applied.
   const mine = note && new Set(note.tracked);
-  const resolved = [...new Set(staged.out.toString('latin1').split('\0'))]
+  const resolved = [...new Set(staged)].sort()
     .filter((p) => p && !unmerged.has(p) && (!mine || mine.has(p)))
     .map(toUtf8);
-  const edit = kind === 'rebase' && !unmerged.size ? await editStop(git) : null;
-  const unstaged = kind === 'rebase' && !edit ? (await unstagedPaths(git, unmerged)).map(toUtf8) : [];
+  const edit = await editing;
+  const unstaged = changing && !edit ? [...new Set(await changing)].map(toUtf8) : [];
   return { kind, title, files, resolved, unstaged, edit, stash: note && { sha: note.sha, pop: note.pop } };
 }
 
@@ -274,6 +288,19 @@ export async function remoteFor(git: Git, branch: string | null): Promise<string
   return names.includes('origin') ? 'origin' : (names[0] ?? null);
 }
 
+const maintaining = new WeakMap<Git, NodeJS.Timeout>();
+
+/** `git maintenance run --auto`, as a fetch runs it, a moment after the fetches asked together are over. */
+function maintainSoon(git: Git) {
+  clearTimeout(maintaining.get(git));
+  const timer = setTimeout(() => {
+    maintaining.delete(git);
+    void git.run(['maintenance', 'run', '--auto', '--quiet'], { allowFail: true, timeout: 600_000 }).catch(() => {});
+  }, 1000);
+  timer.unref();
+  maintaining.set(git, timer);
+}
+
 /** Running fetches, so a second request for the same remote waits for the first. */
 const fetches = new Map<string, Promise<void>>();
 
@@ -288,8 +315,9 @@ export function fetchFrom(git: Git, remote: string): Promise<void> {
   let p = fetches.get(key);
   if (!p) {
     p = (async () => {
-      const r = await runWithProgress(git, 'fetch', remote, ['fetch', remote], { allowFail: true, timeout: 120_000, env: await networkEnv(git) });
-      if (r.code === 0) return;
+      // Git's housekeeping after a fetch (`maintenance run --auto`, a process or two) runs once it's answered, not before.
+      const r = await runWithProgress(git, 'fetch', remote, ['fetch', '--no-auto-maintenance', remote], { allowFail: true, timeout: 120_000, env: await networkEnv(git) });
+      if (r.code === 0) return maintainSoon(git);
       const err = r.err.trim();
       const auth = /terminal prompts disabled|could not read Username|Authentication failed|Permission denied|Host key verification failed/i.test(err);
       throw new GitError(
@@ -309,8 +337,12 @@ export function fetchFrom(git: Git, remote: string): Promise<void> {
  * reach until the timeout, doesn't hold it up.
  */
 export async function fetchRemote(repo: Repo, req: { base?: unknown } = {}): Promise<FetchResult> {
-  // What every ref points at, before and after: whether the fetch moved anything.
-  const refs = () => repo.git.text(['for-each-ref', '--format=%(objectname) %(refname)'], { allowFail: true });
+  // What every ref points at, before and after: whether the fetch moved anything (read from their files where that's safe).
+  const refs = async () => {
+    const known = await repo.git.refsUnder('refs/');
+    if (known) return [...known].join('\n');
+    return repo.git.text(['for-each-ref', '--format=%(refname)\t%(objectname)'], { allowFail: true }).then((t) => t.replaceAll('\t', ','));
+  };
   const [listed, before] = await Promise.all([repo.git.remotes(), refs()]);
   let remotes = listed.names;
   if (!remotes.length) throw new GitError('This repository has no remote to fetch from.');
@@ -896,14 +928,18 @@ export async function continueNow(repo: Repo, label?: string): Promise<SyncResul
       throw new GitError(`Still conflicted: ${unmerged.join(', ')}. Resolve and mark them resolved first. Nothing was changed.`);
     }
     if (kind === 'stash') return finishStash(repo);
-    if (kind === 'rebase') {
+    const refuseUnstaged = async () => {
       const unstaged = (await unstagedPaths(git, new Map())).map(toUtf8);
       if (unstaged.length) {
         throw new GitError(
           `Changed since staged: ${unstaged.join(', ')}. Stage ${unstaged.length === 1 ? 'it' : 'them'} to keep the change in the commit, or undo it; a rebase won't continue otherwise. Nothing was changed.`,
         );
       }
-    }
+    };
+    // git rebase --continue (the merge backend's) refuses itself, changing nothing, while a file differs from the
+    // index: why is asked only then, rather than before every continue (a git, which on a busy machine counts).
+    const refusesItself = kind === 'rebase' && existsSync(join(git.gitDir, 'rebase-merge'));
+    if (kind === 'rebase' && !refusesItself) await refuseUnstaged();
     const head = await repo.head();
     const branch = await opBranch(repo, kind);
     // A rebase moves the branch from where it was before it started; so does a series of cherry-picks or reverts.
@@ -921,6 +957,7 @@ export async function continueNow(repo: Repo, label?: string): Promise<SyncResul
         const n = (await unmergedPaths(git)).size;
         return done(repo, `Continued; the ${kind} stopped again${n ? ` with conflicts in ${plural(n, 'file')}` : ''}.`);
       }
+      if (refusesItself) await refuseUnstaged();
       throw new GitError(`Couldn't continue the ${kind}; it's still in progress and nothing was lost.\n${output}`);
     }
     const back = await withAutostash(repo, '');
@@ -933,9 +970,9 @@ export async function continueNow(repo: Repo, label?: string): Promise<SyncResul
 
 /** Back up `sha` unless it's already the newest backup of `branch`. */
 async function backupOnce(repo: Repo, sha: string, label: string, branch: string | null) {
-  const newest = await repo.git.text([
-    'for-each-ref', '--sort=-refname', '--count=1', '--format=%(objectname)', `refs/legit/backups/${branch ?? '_detached'}/`,
-  ]);
+  const prefix = `refs/legit/backups/${branch ?? '_detached'}/`;
+  const known = await repo.git.refsUnder(prefix);
+  const newest = known ? ([...known.values()].at(-1) ?? '') : await repo.git.text(['for-each-ref', '--sort=-refname', '--count=1', '--format=%(objectname)', prefix]);
   if (newest !== sha) await repo.backup(sha, label, branch);
 }
 
@@ -1108,6 +1145,24 @@ export async function worktreeTree(git: Git, head: string, paths: string[]): Pro
 }
 
 /**
+ * The diff from HEAD to the tracked files as they are (resolved or not), as `worktreeTree` of `changedPaths`
+ * and a diff-tree would make it, in two gits rather than five: in a copy of the index (which has every
+ * other path as HEAD has it, or as staged: the same as the working tree's, or changed and so staged here),
+ * every tracked file is staged, and that's diffed with HEAD. Null when the index can't be copied.
+ */
+async function trackedDiff(git: Git, head: string): Promise<Buffer | null> {
+  const index = join(tmpdir(), `legit-index-${randomBytes(6).toString('hex')}`);
+  const env = { GIT_INDEX_FILE: index };
+  try {
+    if (!(await git.copyIndex(index).catch(() => false))) return null;
+    await git.run(['add', '-u'], { env });
+    return (await git.run(['diff-index', '--cached', ...DIFF_ARGS, head], { env })).out;
+  } finally {
+    await unlink(index).catch(() => {});
+  }
+}
+
+/**
  * What finishing would change on top of HEAD, from the working tree (conflict markers
  * included), as a snapshot the diff view can page through.
  */
@@ -1118,8 +1173,9 @@ export async function conflictDiff(repo: Repo): Promise<CommitDiff> {
   if (!head || !(await currentKind(git))) throw new GitError('Nothing is being merged.');
   // A stash's: its own files, without the other changes that were there before it.
   const note = await readStashNote(git);
-  const tree = await worktreeTree(git, head, note ? [...new Set([...note.tracked, ...note.untracked])] : await changedPaths(git));
-  const { out } = await git.run(['diff-tree', ...DIFF_ARGS, await git.treeOf(head), tree]);
+  const out =
+    (!note && (await trackedDiff(git, head))) ||
+    (await git.run(['diff-tree', ...DIFF_ARGS, await git.treeOf(head), await worktreeTree(git, head, note ? [...new Set([...note.tracked, ...note.untracked])] : await changedPaths(git))])).out;
   const d = parseDiff(out.toString('latin1'), '');
   // Conflicted files first, each group in the tree's order.
   const { stages: unmerged, links } = await unmergedEntries(git);
