@@ -232,7 +232,9 @@ npm run check      # svelte-check + tsc
   cherry-picks. On macOS it runs the git that `/usr/bin/git` (a stub) would, skipping the stub, except for what may run a
   hook. `Git.status` reads legit's own copy of the index, kept up to date with an untracked cache, so a status on a big
   tree is quick without ever writing the repository's index. `trees.ts` builds a tree with some paths changed in
-  memory (splitting, editing lines).
+  memory (splitting, editing lines). `readcache.ts` keeps read-only answers (config, refs, worktrees, the index's
+  entries) until a file they read changes, so a busy machine's slow process starts aren't paid again and again; a
+  read that depends on anything else runs with `fresh: true`.
 - `src/server/repo.ts` holds the operations, backups and safety checks. `sync.ts` fetches, pulls, merges and rebases onto other branches, and finishes or aborts conflicted operations. `diff.ts` parses diffs (a big one's patches made by several `git diff-pairs` at once) and rebuilds files from a subset of lines.
   `branches.ts` lists, creates, renames, deletes and restores branches and switches between them; `worktrees.ts` lists, adds
   and removes worktrees; `stash.ts` stashes and
