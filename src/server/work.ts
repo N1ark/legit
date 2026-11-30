@@ -91,6 +91,29 @@ export function shownWork(git: Git): Promise<{ diff: CommitDiff; index: string }
   return reuse(git, 'diff', () => workDiff(git, ''));
 }
 
+/**
+ * What's shown of uncommitted changes in folder `dir` (`/`-separated, as the watcher names it), as a
+ * string that's different whenever that is: status of the files in it, each untracked file listed, and
+ * each listed file's stat (a changed file changed again). Null when status fails.
+ */
+export async function folderState(git: Git, dir: string): Promise<string | null> {
+  const r = await git.run(['--literal-pathspecs', 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--', dir], { env: NO_LOCKS, allowFail: true });
+  if (r.code !== 0) return null;
+  const items = r.out.toString('latin1').split('\0');
+  const paths: string[] = [];
+  for (let k = 0; k < items.length; k++) {
+    const e = items[k];
+    // `1 XY sub mH mI mW hH hI path`, `2 … X<score> path` then its old path, `u … h1 h2 h3 path`, `? path`.
+    const fields = e[0] === '1' ? 8 : e[0] === '2' ? 9 : e[0] === 'u' ? 10 : e[0] === '?' ? 1 : -1;
+    if (fields >= 0) paths.push(e.split(' ').slice(fields).join(' '));
+    if (e[0] === '2') k++;
+  }
+  const stats = await Promise.all(
+    paths.map((p) => lstat(join(git.root, Buffer.from(p, 'latin1').toString('utf8')), { bigint: true }).then((st) => `${st.ino} ${st.mode} ${st.size} ${st.mtimeNs} ${st.ctimeNs}`, () => '-')),
+  );
+  return `${r.out.toString('latin1')}\0${stats.join('\0')}`;
+}
+
 async function countWork(git: Git): Promise<Counts> {
   const r = await git.status(['status', '--porcelain=v2', '-z', '--untracked-files=normal'], { allowFail: true });
   const counts = { staged: 0, unstaged: 0, untracked: 0 };

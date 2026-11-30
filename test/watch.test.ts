@@ -70,6 +70,66 @@ test('a build writing thousands of files into an ignored folder tells the page n
   }
 });
 
+test('a build in a nested ignored folder, even one inside another, is learnt as ignored: git is asked once, not on every look', async () => {
+  // As charon's: `charon/target` (no leading slash, not at the top), and a build of a copy inside it.
+  mkdirSync(join(t.dir, 'charon/src'), { recursive: true });
+  t.commit('one', { 'charon/src/lib.rs': 'fn main() {}\n', '.gitignore': 'charon/target\ncharon/*/target\n' });
+  const repo = await Repo.open(t.dir);
+  const asked: string[] = [];
+  const run = repo.git.run.bind(repo.git);
+  repo.git.run = (args, opts) => {
+    if (args[0] === 'check-ignore' || args[0] === 'status') asked.push(args[0]);
+    return run(args, opts);
+  };
+  const s = await serve(repo, { port: 0, dist: t.tmp() });
+  try {
+    await sleep(300);
+    asked.length = 0;
+    let n = 0;
+    const build = (count: number) => {
+      for (let i = 0; i < count; i++, n++) {
+        const dir = `charon/target${n % 2 ? '/order-by-name/charon/target' : ''}/debug/build/c${n % 7}/out`;
+        mkdirSync(join(t.dir, dir), { recursive: true });
+        t.write(`${dir}/conftest-${n}.o.tmp`, String(n));
+        fs.renameSync(join(t.dir, `${dir}/conftest-${n}.o.tmp`), join(t.dir, `${dir}/conftest-${n}.o`));
+      }
+    };
+    // Bursts a look apart, as a build goes on.
+    const events = await eventsDuring(s.url, () => {
+      build(300);
+      const more = setInterval(() => build(300), 150);
+      setTimeout(() => clearInterval(more), 750);
+    });
+    assert.deepEqual(events, []);
+    assert.ok(asked.length <= 3, `git asked ${asked.length} times: ${asked.join(' ')}`);
+    // A change that counts still does.
+    assert.deepEqual(await eventsDuring(s.url, () => t.write('charon/src/lib.rs', 'fn main() { }\n')), ['work']);
+    // A file in the ignored folder made tracked: its changes count from then on.
+    t.git('add', '-f', 'charon/target/debug/build/c0/out/conftest-0.o');
+    await sleep(300);
+    assert.deepEqual(await eventsDuring(s.url, () => t.write('charon/target/debug/build/c0/out/conftest-0.o', 'changed')), ['work']);
+  } finally {
+    s.close();
+  }
+});
+
+test('a folder said to change, with nothing shown in it changed, tells the page once, not each time', { skip: process.platform !== 'darwin' }, async () => {
+  mkdirSync(join(t.dir, 'charon'));
+  t.commit('one', { 'charon/a': 'a\n' });
+  const s = await serve(await Repo.open(t.dir), { port: 0, dist: t.tmp() });
+  try {
+    await sleep(300);
+    const touch = () => fs.utimesSync(join(t.dir, 'charon'), new Date(), new Date());
+    assert.deepEqual(await eventsDuring(s.url, touch), ['work']);
+    assert.deepEqual(await eventsDuring(s.url, touch), []);
+    // A file in it changing is said as such.
+    assert.deepEqual(await eventsDuring(s.url, () => (t.write('charon/a', 'b\n'), touch())), ['work']);
+    assert.deepEqual(await eventsDuring(s.url, touch), []);
+  } finally {
+    s.close();
+  }
+});
+
 test('folders made after the server started are watched too, and commits from a terminal are seen', async () => {
   t.commit('one', { f: '1\n' });
   const s = await serve(await Repo.open(t.dir), { port: 0, dist: t.tmp() });
