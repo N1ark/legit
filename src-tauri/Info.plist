@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- No App Nap: a napping app's servers (the spare started ahead of need included) run at a
+	     lowered priority for good, and so does every git they start, each then waiting up to
+	     seconds to run on a busy Mac. Merged into the app's Info.plist by Tauri. -->
+	<key>NSAppSleepDisabled</key>
+	<true/>
+</dict>
+</plist>

@@ -15,6 +15,7 @@
 // can tell its own wait for an answer apart from the server's (ui/lib/logs.ts).
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { execFile } from 'node:child_process';
 import { PerformanceObserver, performance } from 'node:perf_hooks';
 import { log } from './log.ts';
 
@@ -187,6 +188,26 @@ export function watch() {
     // No GC entries here: the stall is noted without them.
   }
   timer = setInterval(tick, TICK).unref();
+  // Started lowered, it stays lowered, and so does every git it starts: said once, it's the first thing to know.
+  setTimeout(() => {
+    lowered().then((p) => p && log(`legit's server runs at a lowered priority (${p}): on a busy Mac, it and each git it starts wait behind everything else`));
+  }, 3000).unref();
+}
+
+/**
+ * On macOS, the server's own priority when the system lowered it ("utility", "background"), else ''. A
+ * process started by one that was lowered (an app napping, a background job) is too, and so is
+ * everything it starts: on a busy Mac each git then waits 0.1 to several seconds to run, instead of
+ * milliseconds. Read with ps (Node can't ask): its main thread's priority, 31 when not lowered.
+ */
+export function lowered(): Promise<string> {
+  if (process.platform !== 'darwin') return Promise.resolve('');
+  return new Promise((done) =>
+    execFile('/bin/ps', ['-M', '-o', 'pri=', '-p', String(process.pid)], { timeout: 5000 }, (e, out) => {
+      const pri = parseInt(out?.split('\n')[1]?.trim().split(/\s+/).at(-1) ?? '', 10);
+      done(e || !(pri > 0) || pri >= 31 ? '' : pri <= 4 ? 'background' : 'utility');
+    }),
+  );
 }
 
 function tick() {
@@ -225,8 +246,10 @@ function endEpisode(now: number) {
     ? `busy with its own work (${s(e.cpu)} of CPU${gc >= 50 ? `, ${s(gc)} of it collecting garbage` : ''})`
     : `not run although it was waiting to (${s(e.cpu)} of CPU: the Mac asleep, App Nap, or the CPU taken by something else)`;
   const during = [...e.during].slice(0, 4).join(', ');
-  log(
+  const line =
     `slow: the server stalled ${s(e.late)}${e.late > e.longest + 1 ? ` over ${s(now - e.start)} (longest ${s(e.longest)})` : ''}, ${why}` +
-      `${during ? `; answering ${during}${e.during.size > 4 ? ` and ${e.during.size - 4} more` : ''}` : ''}; heap ${mb(heapUsed)}, rss ${mb(rss)}`,
-  );
+    `${during ? `; answering ${during}${e.during.size > 4 ? ` and ${e.during.size - 4} more` : ''}` : ''}; heap ${mb(heapUsed)}, rss ${mb(rss)}`;
+  if (busy) log(line);
+  // Not run although it wanted to: whether the system lowered its priority tells why.
+  else lowered().then((p) => log(p ? `${line}; the server runs at a lowered priority (${p})` : line));
 }
