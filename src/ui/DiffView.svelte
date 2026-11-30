@@ -591,6 +591,8 @@
   }
   /** Y of row r in file i's lines. */
   function rowY(i: number, r: number): number {
+    // Until its contents are in, nothing wraps and nothing's under its rows (the layout asks this of every file).
+    if (!contents[i]) return r * ROW;
     const at = wrapped(i);
     const y = (at ? at[r] : r) * ROW + blocksAbove(i, r);
     if (editing?.i !== i || editing.r >= r) return y;
@@ -843,8 +845,11 @@
   const leads = $derived(files.map((f, i) => (cards[i] ? submoduleHeight(cards[i]) : imageType(f.path) && (f.untracked || f.oldSha !== f.newSha) ? IMG : 0)));
   const lead = (i: number) => fileBlocksHeight(i) + leads[i];
   const linesHeight = (i: number) => rowY(i, rowCount(i)) + PAD;
-  const bodyHeight = (i: number) =>
-    rendered[i] ? fileBlocksHeight(i) + renderedHeight(i) : lead(i) + (files[i].rows ? linesHeight(i) : leads[i] ? 0 : NOTE);
+  const bodyHeight = (i: number, isRendered = !!rendered[i]) =>
+    isRendered ? fileBlocksHeight(i) + renderedHeight(i) : lead(i) + (files[i].rows ? linesHeight(i) : leads[i] ? 0 : NOTE);
+  /** The files with their flag (collapsed, rendered) set, read as a whole: each file reading its own (thousands of them, as each batch of contents
+   *  comes in) would make each one's flag a dependency of the layout. */
+  const flagged = (flags: Record<number, boolean>) => new Set(Object.keys(flags).filter((k) => flags[+k]).map(Number));
   /** The first file that isn't conflicted, after some that are (they come first): the rule goes above it; else -1. */
   const merged = $derived.by(() => {
     const k = files.findIndex((f) => !f.conflicted);
@@ -855,7 +860,10 @@
   const ownedOnly = $derived(!!track && tracking.ownedOnly && track.ownsAny(paths) > 0);
   const shown = (i: number) => !ownedOnly || !!track?.mine(files[i].path);
   /** tops[i] = y of file i; tops[n] = total height (plus one trailing gap). */
-  const tops = $derived(offsets(files.length, (i) => (shown(i) ? HEAD + (collapsed[i] ? 0 : bodyHeight(i)) + GAP + sepAfter(i) : 0)));
+  const tops = $derived.by(() => {
+    const [folded, asPage] = [flagged(collapsed), flagged(rendered)];
+    return offsets(files.length, (i) => (shown(i) ? HEAD + (folded.has(i) ? 0 : bodyHeight(i, asPage.has(i))) + GAP + sepAfter(i) : 0));
+  });
   const fileHeight = (i: number) => tops[i + 1] - tops[i] - GAP - sepAfter(i);
 
   /** [first, end) of the files overlapping the viewport plus overscan; the same array while they stay the same, as they do for most frames of scrolling. */
@@ -1150,35 +1158,47 @@
 
   /** File i shown as `rows` now: lines keep their highlighting (and the line being edited stays so) where they moved to. */
   function replaceRows(i: number, rows: FileRows) {
-    const before = contents[i];
-    const moved = rowMap(before, rows);
-    if (tokens[i]) tokens = { ...tokens, [i]: moveTokens(tokens[i], before, rows, moved) };
-    if (editing?.i === i) {
-      const to = (from: number) => {
-        const n = before.n[from];
-        return moved[from] >= 0 ? moved[from] : rows.n.findIndex((m, k) => m === n && !isHead(rows.kind[k]));
-      };
-      const [r, end] = [to(editing.r), to(editing.end)];
-      if (r >= 0 && end >= r) [editing.r, editing.end] = [r, end];
-      else editing = null;
+    replaceAll({ [i]: rows });
+  }
+
+  /** Each file of `next` shown as its rows now, as `replaceRows` does, all at once: the diff's laid out again once, not once per file. */
+  function replaceAll(next: Record<number, FileRows>) {
+    const t = { ...tokens };
+    for (const [k, rows] of Object.entries(next)) {
+      const i = Number(k);
+      const before = contents[i];
+      const moved = rowMap(before, rows);
+      if (t[i]) t[i] = moveTokens(t[i], before, rows, moved);
+      if (editing?.i === i) {
+        const to = (from: number) => {
+          const n = before.n[from];
+          return moved[from] >= 0 ? moved[from] : rows.n.findIndex((m, k) => m === n && !isHead(rows.kind[k]));
+        };
+        const [r, end] = [to(editing.r), to(editing.end)];
+        if (r >= 0 && end >= r) [editing.r, editing.end] = [r, end];
+        else editing = null;
+      }
+      if (span?.i === i) {
+        const [a, b, from] = [moved[span.a], moved[span.b], moved[span.from]];
+        span = a >= 0 && b >= 0 && from >= 0 ? { i, a, b, from } : null;
+      }
     }
-    if (span?.i === i) {
-      const [a, b, from] = [moved[span.a], moved[span.b], moved[span.from]];
-      span = a >= 0 && b >= 0 && from >= 0 ? { i, a, b, from } : null;
-    }
+    if (Object.keys(next).some((k) => tokens[+k])) tokens = t;
     hoverBlock = null;
-    contents = { ...contents, [i]: rows };
-    queueHighlight(i, rows);
+    contents = { ...contents, ...next };
+    for (const [k, rows] of Object.entries(next)) queueHighlight(Number(k), rows);
   }
 
   // Hiding whitespace (or showing it again) rebuilds every file loaded; the file at the top of the view stays there.
   $effect(() => {
     const ws = hideWhitespace.value;
     untrack(() => {
+      const next: Record<number, FileRows> = {};
       for (const k of Object.keys(contents)) {
         const i = Number(k);
-        if (contents[i].ws !== ws) replaceRows(i, build(i, contents[i].hunks));
+        if (contents[i].ws !== ws) next[i] = build(i, contents[i].hunks);
       }
+      if (Object.keys(next).length) replaceAll(next);
       keepHeld();
     });
   });
@@ -2510,14 +2530,16 @@
       </div>
     </div>
   {/each}
-  {#each shown as v (v)}
-    {#each blocks?.byRow.get(v) ?? [] as b, k (b.key)}
-      {@const y = rowY(i, v) + rowSpan(i, v) * ROW + (blocks.byRow.get(v) ?? []).slice(0, k).reduce((n, x) => n + blockHeight(x), 0)}
-      <div class="gh-slot over" style:top="{y}px" style:height="{blockHeight(b)}px">
-        <div {@attach measureBlock(b)}>{@render blockBody(b)}</div>
-      </div>
+  {#if blocks}
+    {#each shown as v (v)}
+      {#each blocks.byRow.get(v) ?? [] as b, k (b.key)}
+        {@const y = rowY(i, v) + rowSpan(i, v) * ROW + (blocks.byRow.get(v) ?? []).slice(0, k).reduce((n, x) => n + blockHeight(x), 0)}
+        <div class="gh-slot over" style:top="{y}px" style:height="{blockHeight(b)}px">
+          <div {@attach measureBlock(b)}>{@render blockBody(b)}</div>
+        </div>
+      {/each}
     {/each}
-  {/each}
+  {/if}
 {/snippet}
 
 {#snippet ghBlock(b: Block, run: number)}

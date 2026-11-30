@@ -18,6 +18,8 @@ export interface PlacedNote {
 
 /** A file's annotations on the rows showing their lines (a range partly folded away: on what's shown of it); and those with none. */
 export function placeNotes(notes: Annotation[], rows: RowsLike): { placed: PlacedNote[]; elsewhere: Annotation[] } {
+  // Most files have none: their rows (every file loaded, each time one comes in) aren't worth going through.
+  if (!notes.length) return { placed: [], elsewhere: [] };
   const first = notes.map(() => -1);
   const last = notes.map(() => -1);
   for (let r = 0; r < rows.kind.length; r++) {
