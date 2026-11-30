@@ -127,7 +127,8 @@ and `node scripts/gh-demo.ts <dir>` makes a repo whose branches match its pull r
 Losing work is the one failure that matters, so every operation is built to be refused rather than risky:
 
 - **Nothing is ever deleted.** Rewrites only *add* commits; the old ones stay in the object store.
-- **Backups.** Before HEAD moves, the old tip is saved as `refs/legit/backups/<branch>/<time>-<op>`.
+- **Backups.** Before HEAD moves, the old tip is saved as `refs/legit/backups/<branch>/<time>-<op>` (when legit moves
+  HEAD itself, in the same transaction as the move: both happen, or neither).
   These survive restarts and `git gc`. The backups panel restores any of them, and a restore takes its own backup first.
 - **Kept for two weeks.** Backups (and legit's other safety refs) are for undoing a mistake you notice soon, not an
   archive, and each one keeps its objects alive. So refs older than two weeks (or beyond 500 per branch) are pruned,
@@ -170,7 +171,8 @@ Losing work is the one failure that matters, so every operation is built to be r
   change: then the edited commit is written, the tip backed up, and the later commits handed to `git rebase`, which
   stops on the conflict. Editing a commit's files is a real `git rebase -i` too. All of these start with uncommitted
   changes put aside, after a backup of the tip, so aborting always gets back to where you were. New commits are read back through git and checked before HEAD moves.
-- **Atomic.** HEAD is moved with a compare-and-swap (`git update-ref HEAD new old`), so if anything else changed the
+- **Atomic.** HEAD is moved with a compare-and-swap (`git update-ref HEAD new old`, or `update HEAD new old` in a
+  `git update-ref --stdin` transaction with its backup), so if anything else changed the
   branch in the meantime the operation fails instead of clobbering it. Every move also lands in the reflog as
   `legit: <op>`.
 - **Force pushes never clobber work you haven't been shown**: they only happen after an explicit confirmation, and use
@@ -230,11 +232,15 @@ npm run check      # svelte-check + tsc
 - `src/server/git.ts` handles git access: `cat-file --batch` for reading, direct loose-object writes (so no process per
   commit; hundreds at once go into one pack through `index-pack`), and a persistent `merge-tree --stdin` for
   cherry-picks. On macOS it runs the git that `/usr/bin/git` (a stub) would, skipping the stub, except for what may run a
-  hook. `Git.status` reads legit's own copy of the index, kept up to date with an untracked cache, so a status on a big
+  hook (and of those, what can only run a hook, while the repository has none). `Git.status` reads legit's own copy of the index, kept up to date with an untracked cache, so a status on a big
   tree is quick without ever writing the repository's index. `trees.ts` builds a tree with some paths changed in
-  memory (splitting, editing lines). `readcache.ts` keeps read-only answers (config, refs, worktrees, the index's
-  entries) until a file they read changes, so a busy machine's slow process starts aren't paid again and again; a
-  read that depends on anything else runs with `fresh: true`.
+  memory (splitting, editing lines). `readcache.ts` keeps read-only answers (config, refs, worktrees) until a file
+  they read changes, so a busy machine's slow process starts aren't paid again and again; a read that depends on
+  anything else runs with `fresh: true`. Some reads need no git at all: the index's entries (`ls-files -s`, `-u`)
+  come from the index file (`indexfile.ts`, unless it's split or sparse), refs under a folder (remote-tracking
+  branches, backups) from their files and packed-refs, and a first-parent history from the commits (through
+  `cat-file --batch`) down to one listed before; `generated.ts` skips `check-attr` when no attributes file that
+  applies mentions `linguist-generated`.
 - `src/server/repo.ts` holds the operations, backups and safety checks. `sync.ts` fetches, pulls, merges and rebases onto other branches, and finishes or aborts conflicted operations. `diff.ts` parses diffs (a big one's patches made by several `git diff-pairs` at once) and rebuilds files from a subset of lines.
   `branches.ts` lists, creates, renames, deletes and restores branches and switches between them; `worktrees.ts` lists, adds
   and removes worktrees; `stash.ts` stashes and

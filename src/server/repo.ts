@@ -168,6 +168,8 @@ export class Repo {
 
   static async open(path: string) {
     const git = await Git.open(path);
+    // Whether hooks can run, asked once ahead of the first operation that needs to know (see `Git.hookless`).
+    void git.hookless().catch(() => {});
     await pruneRefs(git);
     const repo = new Repo(git);
     // Changes put aside for an operation that was finished elsewhere (or before legit quit) come back.
@@ -259,7 +261,7 @@ export class Repo {
     const [[, remotes], { counts: work }, sync, stashed, push, canUndo, canRedo, base, upstreamMain, commits, github] = await Promise.all([
       refs,
       counting,
-      syncState(this, counting.then((c) => c.unmerged)),
+      syncState(this, counting),
       stashFor(this.git, branch),
       pushing,
       this.applies(stacks.undo.at(-1), 'after', head),
@@ -326,14 +328,23 @@ export class Repo {
 
   /** The branch's upstream, and every remote-tracking ref (read again only once they may have changed: see `remotesStamp`). */
   private async refView(branch: string | null): Promise<RefView> {
-    const [own, remotes] = await Promise.all([
-      branch
-        ? this.git.text(['for-each-ref', '--format=%(objectname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)', `refs/heads/${branch}`])
-        : '',
-      this.remoteRefs(),
-    ]);
+    const [own, remotes] = await Promise.all([branch ? this.branchView(branch) : '', this.remoteRefs()]);
     const [sha, upstream = '', remote = '', remoteRef = ''] = own ? own.split('\0') : [];
     return { sha: sha || null, upstream, remote, remoteRef, ...remotes };
+  }
+
+  /**
+   * `for-each-ref --format=%(objectname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)` of the
+   * branch. Its commit read from its file where that's safe, and its upstream (which follows from the config alone)
+   * kept while the config is unchanged: a commit or a rewrite, which moves the branch, needs no git for it.
+   */
+  private async branchView(branch: string): Promise<string> {
+    const ref = `refs/heads/${branch}`;
+    const sha = await this.git.readRef(ref);
+    if (sha === undefined) return this.git.text(['for-each-ref', '--format=%(objectname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)', ref]);
+    if (!sha) return '';
+    const upstream = await this.git.text(['for-each-ref', '--format=%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)', ref], { reads: ['config'] });
+    return `${sha}\0${upstream || '\0\0'}`;
   }
 
   private remotesSeen: { stamp: string; refs: Pick<RefView, 'remotes' | 'fingerprint'> } | null = null;
@@ -342,15 +353,17 @@ export class Repo {
   private async remoteRefs(): Promise<Pick<RefView, 'remotes' | 'fingerprint'>> {
     const stamp = await this.remotesStamp().catch(() => null);
     if (stamp && this.remotesSeen?.stamp === stamp) return this.remotesSeen.refs;
-    const out = await this.git.text(['for-each-ref', '--format=%(refname)%00%(objectname)', 'refs/remotes/']);
-    const remotes = new Map<string, string>();
+    // Read from their files where that's safe, else as git lists them.
+    const remotes =
+      (await this.git.refsUnder('refs/remotes/')) ??
+      new Map(
+        (await this.git.text(['for-each-ref', '--format=%(refname)%00%(objectname)', 'refs/remotes/']))
+          .split('\n')
+          .map((line) => line.split('\0') as [string, string])
+          .filter(([, sha]) => sha),
+      );
     const hash = createHash('sha1');
-    for (const line of out.split('\n')) {
-      const [ref, sha] = line.split('\0');
-      if (!sha) continue;
-      remotes.set(ref, sha);
-      hash.update(`${ref} ${sha}\n`);
-    }
+    for (const [ref, sha] of remotes) hash.update(`${ref} ${sha}\n`);
     const refs = { remotes, fingerprint: hash.digest('hex') };
     if (stamp) this.remotesSeen = { stamp, refs };
     return refs;
@@ -760,9 +773,14 @@ export class Repo {
   private async moveHead(from: string, to: string, label: string) {
     if (from === to) return;
     const note = await moveWork(this, from, to, label, async () => {
-      await this.backup(from, label);
-      const r = await this.git.run(['update-ref', '-m', `legit: ${label}`, 'HEAD', to, from], { allowFail: true });
+      // The backup and the move in one transaction (one git): both happen, or neither.
+      const backup = await this.backupRef(label);
+      const r = await this.git.run(['update-ref', '-m', `legit: ${label}`, '--stdin'], {
+        input: `create ${backup} ${from}\nupdate HEAD ${to} ${from}\n`,
+        allowFail: true,
+      });
       if (r.code !== 0) throw new GitError(`HEAD moved while rewriting; nothing was changed. ${r.err.trim()}`);
+      this.pruneLater();
     });
     if (note) this.notes.push(note);
   }
@@ -783,13 +801,16 @@ export class Repo {
    * `branch` defaults to the current one (e.g. a rebase in progress passes the branch being rebased).
    */
   async backup(sha: string, label: string, branch?: string | null) {
+    await this.git.run(['update-ref', '-m', `legit: backup before ${label.replace(/[^\w]+/g, '-')}`, await this.backupRef(label, branch), sha, '']);
+    this.pruneLater();
+  }
+
+  /** A new backup's ref: refs/legit/backups/<branch>/<time>-<label>. */
+  private async backupRef(label: string, branch?: string | null) {
     if (branch === undefined) branch = await this.currentBranch();
-    const prefix = this.backupPrefix(branch);
-    label = label.replace(/[^\w]+/g, '-');
     const time = Math.max(Date.now(), this.lastBackup + 1);
     this.lastBackup = time;
-    await this.git.run(['update-ref', '-m', `legit: backup before ${label}`, `${prefix}${time}-${label}`, sha, '']);
-    this.pruneLater();
+    return `${this.backupPrefix(branch)}${time}-${label.replace(/[^\w]+/g, '-')}`;
   }
 
   private pruning: NodeJS.Timeout | undefined;
@@ -1577,8 +1598,16 @@ export class Repo {
    */
   private async hadTip(branch: string, tip: string): Promise<boolean> {
     const ref = `refs/heads/${branch}`;
+    const text = await this.git.reflogText(ref);
+    // Entries are only ever added to the end (a rewrite of the file, an expiry, makes it another): what an entry
+    // reached, the reflog still has. A branch rewritten again after pushing (each edit) needs no git to say so.
+    const had = this.hadTips.get(`${ref} ${tip}`);
+    const prefix = (n: number) => createHash('sha1').update(text!.slice(0, n), 'latin1').digest('hex');
+    // Only the newest 1000 entries are asked about: past that, an entry dropping out could change the answer.
+    const few = text !== null && text.split('\n').length <= 1000;
+    if (few && had && text.length >= had.length && prefix(had.length) === had.hash) return true;
     const read = async () => {
-      const listed = (await this.git.reflogShas(ref)) ?? (await this.git.text(['reflog', 'show', '--format=%H', ref, '--'], { allowFail: true })).split('\n');
+      const listed = (await this.git.reflogShas(ref, text)) ?? (await this.git.text(['reflog', 'show', '--format=%H', ref, '--'], { allowFail: true })).split('\n');
       const shas = [...new Set(listed.filter(Boolean))].slice(0, 1000);
       if (!shas.length) return false;
       const r = await this.git.run(['rev-list', '-1', '--stdin'], {
@@ -1588,8 +1617,17 @@ export class Repo {
       return r.code === 0 && r.out.toString('latin1').trim() === '';
     };
     const stamp = await this.git.reflogStamp(ref);
-    return stamp ? this.git.memo(`had-tip ${ref} ${stamp} ${tip}`, read) : read();
+    const yes = await (stamp ? this.git.memo(`had-tip ${ref} ${stamp} ${tip}`, read) : read());
+    if (yes && few) {
+      this.hadTips.delete(`${ref} ${tip}`);
+      this.hadTips.set(`${ref} ${tip}`, { length: text.length, hash: prefix(text.length) });
+      if (this.hadTips.size > 100) this.hadTips.delete(this.hadTips.keys().next().value!);
+    }
+    return yes;
   }
+
+  /** Reflogs (their start, as a length and a hash) from which a branch's upstream tip was found to be reachable (see `hadTip`). */
+  private hadTips = new Map<string, { length: number; hash: string }>();
 
   /**
    * Push the current branch. When the remote has commits the branch doesn't, only a force push

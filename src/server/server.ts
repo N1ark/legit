@@ -177,6 +177,8 @@ const NOT_STATE = /[\\/](?:objects|logs|hooks|lfs|info|worktrees)(?:[\\/]|$)/;
 const NOT_WORK = /^(?:objects|logs|refs[\\/](?:remotes|tags|legit|worktree[\\/]legit)|FETCH_HEAD$|index(?:\.lock)?$)(?:[\\/]|$)/;
 /** Operations that change only the index (staging): what's looked at after them is new by the index's stat, and stays so. */
 const INDEX_ONLY = new Set(['/api/stage', '/api/unstage']);
+/** Operations that never change what's uncommitted (a fetch moves remote-tracking refs only): what was looked at before stays good. */
+const KEEPS_WORK = new Set(['/api/fetch']);
 
 export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close: () => void }> {
   warmGithub(repo);
@@ -770,7 +772,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     if (req.method !== 'GET') changes++;
     if (path === '/' && !isGone()) warmGithub(repo);
     // What's uncommitted, as looked at before an operation or while it runs, isn't given again after it.
-    const changing = req.method === 'POST';
+    const changing = req.method === 'POST' && !KEEPS_WORK.has(path);
     if (changing) workChanged(repo.git);
     try {
       if (path.startsWith('/api/') && path !== '/api/events' && path !== '/api/logs') {

@@ -11,7 +11,8 @@ import { availableParallelism, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { noteGit, notePart, subcommand } from './profile.ts';
-import { ReadCache, readInputs } from './readcache.ts';
+import { type IndexEntry, IndexReader, lsFiles } from './indexfile.ts';
+import { type Input, ReadCache, readInputs } from './readcache.ts';
 
 export class GitError extends Error {
   /** Lets the UI offer a way out, e.g. 'not-integrated' for a force push it can retry. */
@@ -46,6 +47,10 @@ export interface RunOpts {
   signal?: AbortSignal;
   /** Ask git itself, never an answer kept from before (see `Git.run`): reading back what was just written. */
   fresh?: boolean;
+  /** For a read readcache.ts keeps: what its answer depends on, when that's less than its arguments say (see `Repo.refView`). */
+  reads?: Input[];
+  /** No hook can run (see `Git.hookless`): one that runs only hooks needn't go through the PATH's git. */
+  hookless?: boolean;
 }
 
 /** A failed git's error, saying plainly when another git holds a lock, or the folder it ran in is gone. */
@@ -68,6 +73,13 @@ const VIA_PATH = new Set([
 ]);
 
 /**
+ * Of `VIA_PATH`, those that only start a hook (no network, editor or signing): run directly in a repository
+ * that has none (see `Git.hookless`), as the stub's environment then reaches nothing (and the stub's own start,
+ * on a busy machine, takes as long as the git's).
+ */
+const HOOKS_ONLY = new Set(['add', 'checkout-index', 'mv', 'read-tree', 'reset', 'restore', 'rm', 'symbolic-ref', 'update-index', 'update-ref']);
+
+/**
  * The git run for everything else. On macOS the `git` on the PATH is often /usr/bin/git, a stub that asks
  * xcrun where the developer tools are on every run (8 ms a process, more than most reads take), so the git
  * it finds is run directly. The stub also gives git's environment compiler settings (SDKROOT, CPATH…),
@@ -76,12 +88,13 @@ const VIA_PATH = new Set([
 let direct = 'git';
 let locating = false;
 
-function gitFor(args: string[]): string {
+function gitFor(args: string[], hookless = false): string {
   if (!locating) {
     locating = true;
     locateGit();
   }
-  return direct === 'git' || VIA_PATH.has(subcommand(args)) ? 'git' : direct;
+  const sub = subcommand(args);
+  return direct === 'git' || (VIA_PATH.has(sub) && !(hookless && HOOKS_ONLY.has(sub))) ? 'git' : direct;
 }
 
 function locateGit() {
@@ -153,7 +166,7 @@ function spawnGit(cwd: string, args: string[], opts: RunOpts): Promise<RunResult
     // One that may time out gets a process group of its own, so its helpers (a remote helper, a hook), which
     // git leaves running when it's killed and which hold its output open, end with it.
     const group = !!opts.timeout && process.platform !== 'win32';
-    const bin = gitFor(args);
+    const bin = gitFor(args, opts.hookless);
     const p = spawn(bin, args, {
       cwd,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...opts.env },
@@ -303,13 +316,16 @@ const PACK_TYPES: Record<PackType, number> = { commit: 1, tree: 2, blob: 3 };
 const PACK_MIN = 256;
 
 const HEX = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** Commits not in memory `knownFirstParent` reads (one at a time) on its way to one whose list is known, at most. */
+const MAX_READS = 8;
 /** Parsed commits kept (a long history scrolled through would otherwise stay in memory); others are read again. */
 const MAX_COMMITS = 10_000;
 /** Refs kept in the common dir (shared by worktrees), which `readRef` reads from their files. */
 const SHARED_REF = /^refs\/(?:heads|remotes|tags)\/|^refs\/stash$/;
 /** A ref name `readRef` can look up as a file: one of those, and nothing git would read as more than a name. */
-const fileRef = (ref: string) =>
-  SHARED_REF.test(ref) && !/[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{|\.lock$|\/$|\/\.|\/\//.test(ref);
+const fileRef = (ref: string) => SHARED_REF.test(ref) && fileName(ref);
+/** A ref name git takes as it is, and finds as a file of that name. */
+const fileName = (ref: string) => !/[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{|\.lock$|\/$|\/\.|\/\//.test(ref);
 
 export class Git {
   readonly root: string;
@@ -331,6 +347,7 @@ export class Git {
   private lists = new Map<string, Promise<unknown>>();
   private reader: ObjectReader;
   private reads: ReadCache;
+  private index: IndexReader;
 
   private constructor(root: string, gitDir: string, commonDir: string, objectsDir: string, hashAlgo: string) {
     this.root = root;
@@ -345,6 +362,7 @@ export class Git {
     this.reftable = existsSync(join(commonDir, 'reftable'));
     this.reader = new ObjectReader(root);
     this.reads = new ReadCache(root, gitDir, commonDir);
+    this.index = new IndexReader(join(gitDir, 'index'), hashAlgo === 'sha256' ? 32 : 20);
   }
 
   static async open(path: string): Promise<Git> {
@@ -366,18 +384,58 @@ export class Git {
 
   /**
    * Run git in the repository. A read whose answer depends only on config, refs or the index's
-   * entries (see readcache.ts) is answered as it last was when none of those changed since.
+   * entries (see readcache.ts) is answered as it last was when none of those changed since; the
+   * index's entries themselves (`ls-files -s`, `-u`) are read from the index file (see indexfile.ts).
    */
   run(args: string[], opts: RunOpts = {}): Promise<RunResult> {
     // GIT_OPTIONAL_LOCKS changes nothing these reads say (none takes a lock).
     const plainEnv = !opts.env || Object.keys(opts.env).every((k) => k === 'GIT_OPTIONAL_LOCKS');
     const plain = opts.input === undefined && plainEnv && !opts.timeout && !opts.onErr && !opts.onOut && !opts.signal && !opts.fresh;
-    const inputs = plain ? readInputs(args) : null;
+    const read = plain ? readInputs(args) : null;
+    const inputs = read && (opts.reads ?? read);
+    if (!inputs && HOOKS_ONLY.has(subcommand(args)) && opts.hookless === undefined) {
+      return this.hookless().then((none) => run(this.root, args, { ...opts, hookless: none }));
+    }
     if (!inputs) return run(this.root, args, opts);
+    if (inputs[0] === 'index' && !process.env.GIT_INDEX_FILE) return this.indexRead(args, opts);
     return this.reads.read(args, inputs, () => run(this.root, args, { allowFail: true })).then((r) => {
       if (r.code !== 0 && !opts.allowFail) throw gitFailure(this.root, args, r.err, r.code);
       return r;
     });
+  }
+
+  /**
+   * The repository has no hook git could run: none in its hooks folder (samples aside), and no `core.hooksPath`
+   * or `hook.*` config pointing elsewhere. Asked of the config once while it's unchanged, of the folder each time.
+   */
+  async hookless(): Promise<boolean> {
+    const [config, names] = await Promise.all([
+      this.configRead(['config', '-z', '--get-regexp', '^(core\\.hookspath|hook\\..*)$']),
+      readdir(join(this.commonDir, 'hooks')).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? [] : null)),
+    ]);
+    // 1: nothing set.
+    return config.code === 1 && !!names && names.every((n) => n.endsWith('.sample'));
+  }
+
+  /** `ls-files` answered from the index file, when it can be (see `lsFiles`); else by git. */
+  private async indexRead(args: string[], opts: RunOpts): Promise<RunResult> {
+    const entries = await this.index.entries();
+    const out = entries && lsFiles(args, entries);
+    if (out) return { code: 0, out, err: '' };
+    return this.reads.read(args, ['index'], () => run(this.root, args, { allowFail: true })).then((r) => {
+      if (r.code !== 0 && !opts.allowFail) throw gitFailure(this.root, args, r.err, r.code);
+      return r;
+    });
+  }
+
+  /**
+   * A copy of the index at `to`, for a git run on it (GIT_INDEX_FILE) to change in the repository's
+   * stead; false when it isn't one that can be copied alone (a split index).
+   */
+  async copyIndex(to: string): Promise<boolean> {
+    if (process.env.GIT_INDEX_FILE) return false;
+    await copyFile(join(this.gitDir, 'index'), to);
+    return !!(await new IndexReader(to, this.hashAlgo === 'sha256' ? 32 : 20).entries());
   }
 
   /** Run git and return trimmed utf8 stdout. */
@@ -529,25 +587,31 @@ export class Git {
   }
 
   /**
-   * The list from commits written here (whose parents are known exactly) down to one whose list was
-   * given lately, without asking git: what a rewrite's new tip needs. Null when that's not how it goes,
-   * or when git sees parents otherwise than the commits say (replace refs, grafts).
+   * The list from `sha`'s commits (read through `cat-file --batch`, no process: those written here, or by
+   * a `git rebase --continue`) down to one whose list was given lately, without asking git: what a rewrite's
+   * new tip needs. Null when that's not how it goes (none given lately is that near), or when git sees
+   * parents otherwise than the commits say (replace refs, grafts, a shallow clone's edge).
    */
   private async knownFirstParent(sha: string, n: number): Promise<string[] | null> {
-    if (!this.written.has(sha)) return null;
+    if (!this.lastLists.size) return null;
     const stamp = await this.historyStamp();
-    if (existsSync(join(this.commonDir, 'info', 'grafts'))) return null;
+    if (['info/grafts', 'shallow'].some((f) => existsSync(join(this.commonDir, f)))) return null;
     if (existsSync(join(this.commonDir, 'refs', 'replace')) || [...(await this.packedRefs()).keys()].some((r) => r.startsWith('refs/replace/'))) return null;
+    const known = new Set<string>();
+    for (const l of this.lastLists.values()) if (l.stamp === stamp) for (const c of l.list) known.add(c);
     const walk: string[] = [];
+    let reads = 0;
     let at: string | undefined = sha;
     while (at && walk.length < n) {
-      const c: RawCommit | undefined = this.written.has(at) ? this.commits.get(at) : undefined;
+      // A commit any list given lately has: the rest is that list's. Others are read (those not in memory, a few at most).
+      const read: string | null = known.has(at) || (!this.commits.has(at) && reads++ >= MAX_READS) ? null : at;
+      const c: RawCommit | undefined = read ? (await this.loadCommits([read]).catch(() => []))[0] : undefined;
       if (c) {
         walk.push(at);
         at = c.parents[0];
         continue;
       }
-      // The first commit not written here: the rest of the list is that of a list given lately, from it on.
+      // The rest of the list is that of a list given lately, from this commit on.
       for (const seen of [...this.lastLists.values()].reverse()) {
         const i = seen.stamp === stamp ? seen.list.indexOf(at) : -1;
         if (i < 0) continue;
@@ -609,6 +673,49 @@ export class Git {
     }
   }
 
+  /**
+   * The refs under `prefix` (`refs/remotes/`, say) and their SHAs, in order, as `for-each-ref` lists
+   * them: read from their files and packed-refs, no process. Undefined when only git can say (a
+   * reftable, a file that isn't a SHA or a symref to one, a name git wouldn't take).
+   */
+  async refsUnder(prefix: string): Promise<Map<string, string> | undefined> {
+    if (this.reftable || !/^refs\/(?:[^/]+\/)*$/.test(prefix)) return undefined;
+    // A linked worktree's own refs (refs/bisect/…) are in its git dir, and the main one's aren't its.
+    if (this.gitDir !== this.commonDir && /^refs\/(?:(?:worktree|bisect|rewritten)\/)?$/.test(prefix)) return undefined;
+    const loose = new Map<string, string>();
+    let odd = false;
+    const walk = async (dir: string, ref: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') odd = true;
+        return;
+      }
+      await Promise.all(
+        entries.map(async (e) => {
+          const name = ref + e.name;
+          if (e.isDirectory()) return /[^\x21-\x7e]/.test(e.name) ? void (odd = true) : walk(join(dir, e.name), `${name}/`);
+          // Git's own lock files, while it writes one.
+          if (e.name.endsWith('.lock')) return;
+          // Names read as UTF-8 here, and as bytes from packed-refs: only plain ones compare alike.
+          if (!e.isFile() || !fileName(name) || /[^\x21-\x7e]/.test(name)) return void (odd = true);
+          const text = (await readFile(join(dir, e.name), 'latin1').catch(() => '')).trim();
+          if (HEX.test(text)) return void loose.set(name, text);
+          // A symref (refs/remotes/origin/HEAD) lists as what it points at, unless that's gone (as git skips it).
+          const to = text.startsWith('ref: ') ? await this.readRef(text.slice(5)) : undefined;
+          if (to === undefined) odd = true;
+          else if (to) loose.set(name, to);
+        }),
+      );
+    };
+    const [packed] = await Promise.all([this.packedRefs().catch(() => undefined), walk(join(this.commonDir, prefix), prefix)]);
+    if (odd || !packed) return undefined;
+    for (const [ref, sha] of packed) if (ref.startsWith(prefix) && !loose.has(ref)) loose.set(ref, sha);
+    return new Map([...loose].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  }
+
   /** Changes whenever `ref`'s reflog does (appending changes its size; rewriting, its inode); null when only git can say. */
   async reflogStamp(ref: string): Promise<string | null> {
     if (this.reftable || !fileRef(ref)) return null;
@@ -621,16 +728,21 @@ export class Git {
     }
   }
 
-  /** What `ref` pointed at, newest first, as `git reflog show --format=%H` lists it, read from its file; null when only git can say. */
-  async reflogShas(ref: string): Promise<string[] | null> {
+  /** `ref`'s reflog file as it is ('' when there's none); null when only git can say. */
+  async reflogText(ref: string): Promise<string | null> {
     if (this.reftable || !fileRef(ref)) return null;
-    let text: string;
     try {
-      text = await readFile(join(this.commonDir, 'logs', ref), 'latin1');
+      return await readFile(join(this.commonDir, 'logs', ref), 'latin1');
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
-      return code === 'ENOENT' || code === 'ENOTDIR' ? [] : null;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? '' : null;
     }
+  }
+
+  /** What `ref` pointed at, newest first, as `git reflog show --format=%H` lists it, read from its file; null when only git can say. */
+  async reflogShas(ref: string, text?: string | null): Promise<string[] | null> {
+    text ??= await this.reflogText(ref);
+    if (text === null) return null;
     const shas: string[] = [];
     for (const line of text.split('\n')) {
       const sha = line.split(' ', 2)[1];
@@ -836,6 +948,16 @@ export class Git {
     const offset = -new Date().getTimezoneOffset();
     const tz = `${offset < 0 ? '-' : '+'}${String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0')}${String(Math.abs(offset) % 60).padStart(2, '0')}`;
     return `${who} ${Math.floor(Date.now() / 1000)} ${tz}`;
+  }
+
+  /** `git <args>`, a read whose answer follows from the config (and the environment) alone, kept while the config is unchanged. */
+  configRead(args: string[]): Promise<RunResult> {
+    return this.reads.read(args, ['config'], () => run(this.root, args, { allowFail: true }));
+  }
+
+  /** The index's entries, read from its file; null when only git can read it (see indexfile.ts). */
+  indexEntries(): Promise<IndexEntry[] | null> {
+    return process.env.GIT_INDEX_FILE ? Promise.resolve(null) : this.index.entries();
   }
 
   /** Start a tree merger; call `close()` when done. */

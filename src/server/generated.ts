@@ -3,10 +3,11 @@
 // the user's own patterns (from the settings).
 
 import { randomBytes } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { lstat, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, matchesGlob } from 'node:path';
-import type { Git, RunResult } from './git.ts';
+import { type Git, type RunResult, toUtf8 } from './git.ts';
+import { parseTree } from './trees.ts';
 
 /** Patterns without a slash match the file name at any depth. */
 export const DEFAULT_HIDDEN = [
@@ -63,6 +64,8 @@ const ATTR = ['check-attr', '-z', '--stdin'];
 
 /** check-attr's `linguist-generated` for each path, as of commit `sha` (null: the working tree). */
 async function linguistGenerated(git: Git, sha: string | null, paths: string[], many: number): Promise<RunResult> {
+  // Nothing says it: what check-attr would answer (that it's unspecified everywhere) is known without it.
+  if (await unmentioned(git, sha, paths).catch(() => false)) return { code: 0, out: Buffer.alloc(0), err: '' };
   const input = Buffer.from(paths.map((p) => p + '\0').join(''), 'latin1');
   const source = sha ? [`--source=${sha}`] : [];
   if (!sha || paths.length < many) return git.run([...ATTR, ...source, 'linguist-generated'], { input, allowFail: true });
@@ -92,6 +95,85 @@ export async function indexedAttr(git: Git, sha: string, input: Buffer, attr: st
   } finally {
     await rm(env.GIT_INDEX_FILE, { force: true });
   }
+}
+
+/** Folders whose .gitattributes `unmentioned` looks for, at most: past that, git is asked. */
+const MAX_FOLDERS = 500;
+const ATTRIBUTE = 'linguist-generated';
+
+/**
+ * True when no attributes file that applies to `paths` mentions `linguist-generated`: the .gitattributes of
+ * their folders (as of commit `sha`, read through `cat-file --batch`; or in the working tree, else the index, as
+ * check-attr reads them), the repository's info/attributes, the user's and the system's. A macro that sets it
+ * names it too, where it's defined. Then it's unspecified for every path, without a check-attr (a process, which
+ * on a busy machine takes as long as the diff itself). False whenever that can't be told.
+ */
+async function unmentioned(git: Git, sha: string | null, paths: string[]): Promise<boolean> {
+  if (process.env.GIT_ATTR_SOURCE) return false;
+  const folders = new Set(['']);
+  for (const p of paths) {
+    for (let at = p.indexOf('/'); at >= 0; at = p.indexOf('/', at + 1)) folders.add(p.slice(0, at));
+    if (folders.size > MAX_FOLDERS) return false;
+  }
+  const [tree, system, global, files] = await Promise.all([
+    git.configRead(['config', '--get', 'attr.tree']),
+    git.configRead(['var', 'GIT_ATTR_SYSTEM']),
+    git.configRead(['var', 'GIT_ATTR_GLOBAL']),
+    sha ? committedAttrs(git, sha, folders) : workingAttrs(git, folders),
+  ]);
+  // Attributes read from another tree than the one asked about.
+  if (tree.out.length || tree.code > 1 || !files) return false;
+  const outside = [join(git.commonDir, 'info', 'attributes'), ...[system, global].map((r) => r.out.toString('utf8').trim()).filter(Boolean)];
+  const texts = await Promise.all(outside.map((f) => readFile(f).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' || e.code === 'ENOTDIR' ? Buffer.alloc(0) : null))));
+  return [...texts, ...files].every((t) => t !== null && !t.includes(ATTRIBUTE));
+}
+
+/** The .gitattributes of `folders` in commit `sha`'s tree, a level of folders at a time; null if one can't be read. */
+async function committedAttrs(git: Git, sha: string, folders: Set<string>): Promise<Buffer[] | null> {
+  const hashBytes = git.emptyTree.length / 2;
+  const blobs: string[] = [];
+  let level = new Map([['', await git.treeOf(sha)]]);
+  while (level.size) {
+    const trees = await git.readObjects([...new Set(level.values())]);
+    const next = new Map<string, string>();
+    for (const [dir, tree] of level) {
+      const o = trees.get(tree);
+      const entries = o?.type === 'tree' ? parseTree(o.data, hashBytes) : null;
+      if (!entries) return null;
+      for (const e of entries) {
+        const path = dir ? `${dir}/${e.name}` : e.name;
+        if (e.name === '.gitattributes') {
+          // A link, git doesn't follow: what it makes of one is its own.
+          if (e.mode !== '100644' && e.mode !== '100755') return null;
+          blobs.push(e.sha);
+        } else if (e.mode === '40000' && folders.has(path)) next.set(path, e.sha);
+      }
+    }
+    level = next;
+  }
+  const read = await git.readObjects(blobs);
+  return blobs.every((b) => read.get(b)?.type === 'blob') ? blobs.map((b) => read.get(b)!.data) : null;
+}
+
+/** The .gitattributes of `folders` in the working tree, else in the index (as check-attr reads them); null if one can't be read. */
+async function workingAttrs(git: Git, folders: Set<string>): Promise<Buffer[] | null> {
+  const entries = await git.indexEntries();
+  if (!entries) return null;
+  const staged = new Map(entries.filter((e) => e.stage === 0 && /(?:^|\/)\.gitattributes$/.test(e.path)).map((e) => [e.path, e.sha]));
+  const out: (Buffer | null | string)[] = await Promise.all(
+    [...folders].map(async (dir) => {
+      const path = dir ? `${dir}/.gitattributes` : '.gitattributes';
+      const file = join(git.root, toUtf8(path));
+      const st = await lstat(file).catch((e: NodeJS.ErrnoException) => (e.code === 'ENOENT' || e.code === 'ENOTDIR' ? undefined : null));
+      if (st === null || (st && !st.isFile())) return null;
+      if (st) return readFile(file).catch(() => null);
+      return staged.get(path) ?? Buffer.alloc(0);
+    }),
+  );
+  const blobs = out.filter((x): x is string => typeof x === 'string');
+  const read = await git.readObjects(blobs);
+  const texts = out.map((x) => (typeof x === 'string' ? (read.get(x)?.type === 'blob' ? read.get(x)!.data : null) : x));
+  return texts.every((t) => t !== null) ? (texts as Buffer[]) : null;
 }
 
 /** `sha`: the commit whose .gitattributes apply; null for the working tree. `extra`: the user's patterns. */

@@ -16,7 +16,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 /** What a git read depends on. */
-type Input = 'config' | 'refs' | 'index';
+export type Input = 'config' | 'refs' | 'index';
 
 /** Answers kept, and the largest kept. */
 const MAX_ENTRIES = 300;

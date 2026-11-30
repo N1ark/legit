@@ -72,7 +72,14 @@ async function reuse<T>(git: Git, kind: string, look: () => Promise<T>): Promise
   return entry.value;
 }
 
-type Counts = { counts: { staged: number; unstaged: number; untracked: number }; unmerged: boolean | null };
+type Counts = {
+  counts: { staged: number; unstaged: number; untracked: number };
+  unmerged: boolean | null;
+  /** Tracked files (byte strings), submodules aside, whose file differs from the index, as `git diff --ignore-submodules --name-only` lists them; null when status couldn't say. */
+  changed: string[] | null;
+  /** Paths (byte strings) whose index entry differs from HEAD's, conflicted ones aside, as `diff-index --cached --name-only HEAD` lists them; null as above. */
+  staged: string[] | null;
+};
 
 /**
  * Files with staged changes, unstaged changes, and untracked files; and whether any is conflicted
@@ -80,7 +87,7 @@ type Counts = { counts: { staged: number; unstaged: number; untracked: number };
  */
 export async function workCounts(git: Git): Promise<Counts> {
   const c = await reuse(git, 'counts', () => countWork(git));
-  return { counts: { ...c.counts }, unmerged: c.unmerged };
+  return { counts: { ...c.counts }, unmerged: c.unmerged, changed: c.changed && [...c.changed], staged: c.staged && [...c.staged] };
 }
 
 /**
@@ -117,18 +124,29 @@ export async function folderState(git: Git, dir: string): Promise<string | null>
 async function countWork(git: Git): Promise<Counts> {
   const r = await git.status(['status', '--porcelain=v2', '-z', '--untracked-files=normal'], { allowFail: true });
   const counts = { staged: 0, unstaged: 0, untracked: 0 };
-  if (r.code !== 0) return { counts, unmerged: null };
+  if (r.code !== 0) return { counts, unmerged: null, changed: null, staged: null };
   let unmerged = false;
-  for (const entry of r.out.toString('latin1').split('\0')) {
+  const changed: string[] = [];
+  const staged: string[] = [];
+  const entries = r.out.toString('latin1').split('\0');
+  for (let k = 0; k < entries.length; k++) {
+    const entry = entries[k];
     if (entry.startsWith('? ')) counts.untracked++;
     else if (entry.startsWith('1 ') || entry.startsWith('2 ') || entry.startsWith('u ')) {
       if (entry[0] === 'u') unmerged = true;
       const xy = entry.slice(2, 4);
       if (xy[0] !== '.') counts.staged++;
       if (xy[1] !== '.') counts.unstaged++;
+      // `1 XY sub mH mI mW hH hI path`, `2 XY sub mH mI mW hH hI Xscore path` then its old path, `u XY sub m1 m2 m3 mW h1 h2 h3 path`.
+      const fields = entry[0] === '1' ? 8 : entry[0] === '2' ? 9 : 10;
+      const path = entry.split(' ').slice(fields).join(' ');
+      if (xy[1] !== '.' && entry[5] !== 'S') changed.push(path);
+      // A rename staged is its old path's deletion too.
+      if (xy[0] !== '.' && entry[0] !== 'u') staged.push(path, ...(entry[0] === '2' ? [entries[k + 1]] : []));
+      if (entry[0] === '2') k++;
     }
   }
-  return { counts, unmerged };
+  return { counts, unmerged, changed, staged };
 }
 
 /** An index entry that differs from HEAD's: `diff-index --cached --raw`. */
@@ -166,7 +184,7 @@ interface Read {
  * The last listing's files: one that hasn't changed since isn't read or worked out again, and
  * the snapshots that have it share its lines.
  */
-const listed = new WeakMap<Git, { files: Map<string, Known>; untracked: Map<string, Read>; patches: Patches }>();
+const listed = new WeakMap<Git, { files: Map<string, Known>; untracked: Map<string, Read>; patches: Patches; staged: string[] }>();
 
 /** Each file's part of the HEAD-to-working-tree diff (as parsed, before a listing adds to it) by its `stamp`, and what else it depends on. */
 interface Patches {
@@ -332,20 +350,6 @@ export function submoduleStates(out: Buffer): Map<string, { state: string; head:
   return states;
 }
 
-/**
- * Status of just the submodules, untracked files inside them included (status without untracked
- * files leaves those out); null without submodules, so other repos pay nothing.
- */
-async function submoduleStatus(git: Git): Promise<Buffer | null> {
-  const paths = [...(await submodulePaths(git)).keys()].filter((p) => fromUtf8(toUtf8(p)) === p);
-  if (!paths.length) return null;
-  const r = await git.run(['--literal-pathspecs', 'status', '--porcelain=v2', '-z', '--untracked-files=normal', '--no-renames', '--', ...paths.map(toUtf8)], {
-    env: NO_LOCKS,
-    allowFail: true,
-  });
-  return r.code === 0 ? r.out : null;
-}
-
 /** Paths whose working-tree file differs from the index (`status --porcelain=v2 -z --no-renames`), conflicted ones included. */
 export function unstagedPaths(out: Buffer): Set<string> {
   const paths = new Set<string>();
@@ -387,13 +391,14 @@ const MAX_STATUS_PATHS = 1000;
 
 /**
  * `status --porcelain=v2 -z --untracked-files=no --no-renames` of only `paths` (nothing to run for none),
- * and which it looked at: null for every file, when they're too many or can't all be named.
+ * and which it looked at: null for every file, when they're too many or can't all be named. `untracked`:
+ * with untracked files (`normal`), for submodules among them, whose untracked files inside are otherwise left out.
  */
-async function trackedStatus(git: Git, paths: string[]): Promise<{ out: Buffer; asked: Set<string> | null }> {
+async function trackedStatus(git: Git, paths: string[], untracked = false): Promise<{ out: Buffer; asked: Set<string> | null }> {
   if (!paths.length) return { out: Buffer.alloc(0), asked: new Set() };
   // Arguments reach git as UTF-8: a path that isn't can't be named.
   const named = paths.length <= MAX_STATUS_PATHS && paths.every((p) => fromUtf8(toUtf8(p)) === p);
-  const args = ['status', '--porcelain=v2', '-z', '--untracked-files=no', '--no-renames'];
+  const args = ['status', '--porcelain=v2', '-z', `--untracked-files=${untracked ? 'normal' : 'no'}`, '--no-renames'];
   const { out } = await git.run(named ? ['--literal-pathspecs', ...args, '--', ...paths.map(toUtf8)] : args, { env: NO_LOCKS });
   return { out, asked: named ? new Set(paths) : null };
 }
@@ -406,10 +411,21 @@ async function trackedStatus(git: Git, paths: string[]): Promise<{ out: Buffer; 
 export async function workDiff(git: Git, key: string): Promise<{ diff: CommitDiff; index: string }> {
   const last = listed.get(git);
   const listing = git.run(['diff-index', '--cached', '-r', '-z', '-M', '--raw', '--full-index', 'HEAD'], { env: NO_LOCKS });
-  // Status (another look at every file) only of the files staged: any other's index entry is HEAD's, so the diff from HEAD says how its file differs.
-  const staging = listing.then((c) => {
+  // Status (another look at every file) only of the files staged: any other's index entry is HEAD's, so the diff from HEAD
+  // says how its file differs. Asked alongside the listing, of the files staged when last listed (what's staged changes
+  // here, mostly, and is listed again after), with the submodules (untracked files inside them included, which status
+  // without untracked files leaves out; repos without any pay nothing); of the files staged now, once listed, only when
+  // that didn't cover them.
+  const subPaths = submodulePaths(git).then((m) => [...m.keys()].filter((p) => fromUtf8(toUtf8(p)) === p));
+  const early = subPaths.then((subs) => trackedStatus(git, [...new Set([...(last?.staged ?? []), ...subs])], subs.length > 0));
+  early.catch(() => {});
+  const staging = Promise.all([listing, subPaths]).then(async ([c, subs]) => {
     const records = rawRecords(c.out);
-    return trackedStatus(git, [...stagedFiles(records).keys()]).then((status) => ({ records, status }));
+    const staged = [...stagedFiles(records).keys()];
+    const e = await early;
+    const subStatus = subs.length ? e.out : null;
+    if (!e.asked || staged.every((p) => e.asked!.has(p))) return { records, status: e, subStatus };
+    return { records, status: await trackedStatus(git, staged), subStatus };
   });
   // A folder listed with its slash is a git repository of its own, nested here.
   const nested = new Set<string>();
@@ -426,14 +442,7 @@ export async function workDiff(git: Git, key: string): Promise<{ diff: CommitDif
   const raw = git.run(['diff-index', '-r', '-z', '-M', '--full-index', '--raw', 'HEAD'], { env: NO_LOCKS }).then((r) => rawList(r.out));
   // The patches are asked for as soon as what changed is known, while untracked files are still being listed (the longer wait).
   const patching = raw.then((rawFiles) => headToFiles(git, key, rawFiles, others.then((u) => [...u]), last?.patches));
-  const [rawFiles, cached, { records, status: first }, untrackedPaths, subStatus, { d, patches }] = await Promise.all([
-    raw,
-    listing,
-    staging,
-    others,
-    submoduleStatus(git),
-    patching,
-  ]);
+  const [rawFiles, cached, { records, status: first, subStatus }, untrackedPaths, { d, patches }] = await Promise.all([raw, listing, staging, others, patching]);
   // Without .gitmodules, what's going on in a submodule is what status says of it.
   const links = subStatus || !first.asked ? [] : rawFiles.map((r) => r.paths.at(-1)!).filter((p, k) => isLink(rawFiles[k]) && !first.asked!.has(p));
   const status = links.length ? await trackedStatus(git, [...first.asked!, ...links]) : first;
@@ -548,7 +557,7 @@ export async function workDiff(git: Git, key: string): Promise<{ diff: CommitDif
   );
   const untracked = new Map<string, Read>();
   reads.forEach((r, k) => r.stat && untracked.set(paths[k], r));
-  listed.set(git, { files: known, untracked, patches });
+  listed.set(git, { files: known, untracked, patches, staged: [...staged.keys()] });
   for (const { f } of reads) {
     f.stage = 'none';
     d.files.push(f);
