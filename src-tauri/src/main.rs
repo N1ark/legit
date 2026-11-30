@@ -88,6 +88,9 @@ static NEXT_ASK: AtomicU64 = AtomicU64::new(1);
 /// How long a page gets to answer; one that doesn't (hung, or still loading) doesn't hold up the switch.
 const ASK_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long the page shown gets to go to another server's itself before it's sent there (see `replace_page`).
+const REPLACE_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// The one window's label (capabilities/default.json grants it the app's commands).
 const WINDOW: &str = "repo";
 
@@ -649,7 +652,7 @@ fn show(app: &AppHandle, repo: &Path, server: Server, ticket: u64) -> Result<(),
         // Named current first: the new page asks which one is (`recent_repos`, `open_worktree`).
         let url = server.url.clone();
         let old = app.state::<Current>().0.lock().unwrap().replace(server);
-        if let Err(e) = window.navigate(url) {
+        if let Err(e) = replace_page(app, &window, url) {
             *switches.origin.lock().unwrap() = before;
             let failed = std::mem::replace(&mut *app.state::<Current>().0.lock().unwrap(), old);
             stop(failed.into_iter().map(|s| s.child).collect());
@@ -682,6 +685,26 @@ fn show(app: &AppHandle, repo: &Path, server: Server, ticket: u64) -> Result<(),
     }
     *app.state::<Current>().0.lock().unwrap() = Some(server);
     update_recent(app, move |list| list.insert(0, opened));
+    Ok(())
+}
+
+/// Show `url` in place of the page shown, which replaces it in the window's history (`location.replace`):
+/// navigated to, the old page stayed in WebKit's back-forward cache, a whole repository's page kept in
+/// memory for a going back that never happens. A page that hasn't gone within `REPLACE_TIMEOUT`
+/// (hung, say) is navigated away from, unless the window has been pointed elsewhere since.
+fn replace_page(app: &AppHandle, window: &WebviewWindow, url: Url) -> tauri::Result<()> {
+    if window.eval(&format!("location.replace({:?})", url.as_str())).is_err() {
+        return window.navigate(url);
+    }
+    let (app, window) = (app.clone(), window.clone());
+    thread::spawn(move || {
+        thread::sleep(REPLACE_TIMEOUT);
+        let origin = url.origin().ascii_serialization();
+        let wanted = app.state::<Switches>().origin.lock().unwrap().as_deref() == Some(origin.as_str());
+        if wanted && window.url().map_or(true, |now| now.origin() != url.origin()) {
+            let _ = window.navigate(url);
+        }
+    });
     Ok(())
 }
 

@@ -598,6 +598,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
       res.write(blind ? 'data: blind\n\n' : ': hi\n\n');
       clients.add(res);
+      clearTimeout(idleTimer);
       shown = true;
       aheadEvery = AHEAD_EVERY;
       if (given !== null && given !== changes) res.write('data: work\n\n');
@@ -606,6 +607,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
         clients.delete(res);
         leaveIfUnwatched();
         if (!clients.size && !gone) aheadSoon();
+        idleSoon();
       });
       return;
     }
