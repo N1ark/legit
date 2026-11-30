@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.31.1 — 2026-11-30
+
+More for a machine kept busy by a build. Measured with every core taken and legit at a lowered priority, gits per request and time:
+
+- The app no longer naps (App Nap). A napping app's servers, and every git they start, could stay at a lowered priority for good: with every core busy, a git then takes 0.1 to several seconds instead of about 10 ms. When the server finds itself lowered anyway, Settings ▸ Logs says so.
+- Staging and unstaging wait on fewer gits (2.2 s instead of 3.4, 1.6 s instead of 2.5), editing a line on half as many (2.5 s instead of 5.3), opening a conflict on 2 instead of 7 (0.8 s instead of 3.0), resolving a block 1.0 s instead of 1.5, continuing a rebase 3.5 s instead of 4.8 (most of it `git rebase --continue` itself). The index and refs are read by legit itself instead of asking git; saving the backup and moving the branch are now one transaction, still refused if the branch moved meanwhile.
+- A commit's diff no longer asks git about generated files when no attributes mention `linguist-generated`. After a fetch, the state comes back with one git instead of three, and git's own housekeeping runs once the fetch has answered.
+- Gits that change the index or refs skip the `/usr/bin/git` stub when the repository has no hooks (0.16 s instead of 0.64 on a busy machine); with a hook, they still go through it.
+
 ## 0.31.0 — 2026-11-30
 
 More speed, mostly for a machine kept busy (a cargo build taking every core), where each git legit starts waits its turn for the CPU.
