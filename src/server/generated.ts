@@ -35,12 +35,19 @@ export function globMatcher(glob: string): (path: string) => boolean {
   // No shortcut where a literal needn't appear (classes, braces, extglobs, escapes) or folds case oddly (non-ASCII).
   const parts = /[[{(\\]|[^\0-\x7f]/.test(glob) ? [] : glob.toLowerCase().split(/[*?/]+/).filter(Boolean);
   return (path) => {
-    if (parts.length && !/[^\0-\x7f]/.test(path)) {
-      const lower = path.toLowerCase();
-      if (!parts.every((p) => lower.includes(p))) return false;
-    }
+    const lower = parts.length ? lowerAscii(path) : null;
+    if (lower !== null) for (const p of parts) if (!lower.includes(p)) return false;
     return matchesGlob(path, glob);
   };
+}
+
+// Every pattern is asked about a path in turn: its lower case is worked out once, not once per pattern.
+let lastPath = '';
+let lastLower: string | null = '';
+/** `path` in lower case; null when it isn't ASCII. */
+function lowerAscii(path: string): string | null {
+  if (path !== lastPath) [lastPath, lastLower] = [path, /[^\0-\x7f]/.test(path) ? null : path.toLowerCase()];
+  return lastLower;
 }
 
 /**
