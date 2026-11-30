@@ -9,7 +9,7 @@ import type { CommitDiff, DiffLine, DiffSummary, FileDiff, FileLines, HunkData, 
 import { imageType } from '../shared/files.ts';
 import { pairedRows } from '../shared/side-by-side.ts';
 import { whitespacePairs } from '../shared/whitespace.ts';
-import { type Git, GitError, toUtf8 } from './git.ts';
+import { type Git, GitError, MAX_RUNNING, toUtf8 } from './git.ts';
 
 const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const TEXT_MODES = new Set(['100644', '100755', '000000']);
@@ -24,8 +24,97 @@ export const RENAME_ARGS = DIFF_ARGS.map((a) => (a === '--no-renames' ? '-M' : a
 /** Diff of a commit against its first parent. All strings are byte strings. */
 export async function commitDiff(git: Git, sha: string): Promise<CommitDiff> {
   const c = await git.commit(sha);
-  const { out } = await git.run(['diff-tree', ...RENAME_ARGS, c.parents[0] ?? git.emptyTree, sha]);
-  return parseDiff(out.toString('latin1'), sha);
+  return parseDiff((await diffTree(git, [c.parents[0] ?? git.emptyTree, sha])).toString('latin1'), sha);
+}
+
+/**
+ * Past this many files, a diff's patches are made by several git processes at once, `PER_PROCESS` files
+ * or more each (up to `MAX_RUNNING` of them): one makes them one file after another, which for a commit
+ * changing thousands of files is seconds of git (rust's 2a66355, 16k files: 1.6s, against 0.3s so).
+ * Below it, starting them takes about what they save.
+ */
+export const PARALLEL_FILES = 1000;
+const PER_PROCESS = 100;
+/** `git diff-pairs` (git 2.50) failed here once: diffs are made whole from then on. */
+let noPairs = false;
+
+/** A path git writes in a patch's header as it is (no quoting): printable ASCII, without `"` or `\`. */
+const PLAIN = /^[\x20-\x21\x23-\x5b\x5d-\x7e]+$/;
+
+/**
+ * `git <pre> diff-tree <args> <rest>`'s output (by default `args` is `RENAME_ARGS`, and `--patch-with-raw -z`
+ * either way). Its raw records come first, all of them before any patch: when they're past `parallel`,
+ * that git is stopped, and `git diff-pairs` makes the same records' patches (the same bytes) in a few
+ * processes at once, each for a run of them. Files moved as they are (a folder moved, say) need no git:
+ * their patch is the header alone, which git still reads both sides to write (seconds, for 27k files).
+ * They're written here, as git does, and come first (records and patches both), the others in order.
+ */
+export async function diffTree(git: Git, rest: string[], args = RENAME_ARGS, pre: string[] = [], parallel = PARALLEL_FILES, per = PER_PROCESS): Promise<Buffer> {
+  const stop = new AbortController();
+  const raw = new RawRecords();
+  const whole = await git.run([...pre, 'diff-tree', ...args, ...rest], {
+    ...(noPairs ? {} : { onOut: (d: Buffer) => raw.end < 0 && raw.feed(d) && raw.starts.length >= parallel && stop.abort() }),
+    signal: stop.signal,
+  });
+  if (!stop.signal.aborted) return whole.out;
+  const { starts, end } = raw;
+  const moved: Buffer[] = [];
+  const headers: string[] = [];
+  const others: Buffer[] = [];
+  starts.forEach((at, k) => {
+    const record = whole.out.subarray(at, starts[k + 1] ?? end);
+    const [meta, from, to] = record.toString('latin1').split('\0');
+    const [oldMode, newMode, oldSha, newSha, status] = meta.slice(1).split(' ');
+    if (status === 'R100' && oldSha === newSha && oldMode === newMode && (oldMode === '100644' || oldMode === '100755') && PLAIN.test(from) && PLAIN.test(to)) {
+      moved.push(record);
+      headers.push(`diff --git a/${from} b/${to}\nsimilarity index 100%\nrename from ${from}\nrename to ${to}\n`);
+    } else others.push(record);
+  });
+  const n = Math.min(MAX_RUNNING, Math.ceil(others.length / per));
+  const runs = Array.from({ length: n }, (_, k) => Buffer.concat(others.slice(Math.floor((k * others.length) / n), Math.floor(((k + 1) * others.length) / n))));
+  const pairArgs = args.filter((a) => a !== '-r' && a !== '-M' && a !== '--no-renames' && a !== '--patch-with-raw');
+  const patches = await Promise.all(runs.map((input) => git.run(['diff-pairs', ...pairArgs, '-p'], { input, allowFail: true })));
+  if (patches.every((p) => p.code === 0)) {
+    return Buffer.concat([...moved, ...others, Buffer.from([0]), Buffer.from(headers.join(''), 'latin1'), ...patches.map((p) => p.out)]);
+  }
+  noPairs = true;
+  return (await git.run([...pre, 'diff-tree', ...args, ...rest])).out;
+}
+
+/** Finds where `--raw -z` output's records start, and where they end, as it comes. */
+class RawRecords {
+  /** Offset of each record's ":". */
+  starts: number[] = [];
+  /** Offset just past the last record, once it's known to be the last; -1 until then. */
+  end = -1;
+  private at = 0;
+  /** NULs to the end of the current record (its metadata's, then its paths': 2 or 3), 0 between records. */
+  private nuls = 0;
+  /** Spaces seen in the current record's metadata: its status letter follows the fourth. */
+  private spaces = 0;
+
+  /** Take the next chunk; true once the end is known. */
+  feed(d: Buffer): boolean {
+    for (let k = 0; k < d.length; k++, this.at++) {
+      const c = d[k];
+      if (this.nuls === 0) {
+        if (c !== 0x3a) {
+          this.end = this.at;
+          return true;
+        }
+        this.starts.push(this.at);
+        this.nuls = 2;
+        this.spaces = 0;
+      } else if (c === 0) this.nuls--;
+      else if (c === 0x20 && this.nuls === 2 && this.spaces < 5) this.spaces++;
+      // A rename or copy names two paths.
+      else if (this.spaces === 4 && this.nuls === 2 && (c === 0x52 || c === 0x43)) {
+        this.nuls = 3;
+        this.spaces = 5;
+      } else if (this.spaces === 4) this.spaces = 5;
+    }
+    return false;
+  }
 }
 
 /**
@@ -181,6 +270,21 @@ function counts(hunks: Hunk[]) {
   return c;
 }
 
+/**
+ * Count `d`'s files' rows ahead of `summarize`, a few milliseconds at a time, so that the git processes
+ * working out the rest of the summary meanwhile (which files are generated) aren't kept waiting for their
+ * output to be read.
+ */
+export async function precount(d: CommitDiff): Promise<void> {
+  let since = performance.now();
+  for (const f of d.files) {
+    counts(f.hunks);
+    if (performance.now() - since < 8) continue;
+    await new Promise(setImmediate);
+    since = performance.now();
+  }
+}
+
 /** File list with exact row counts and widths, but no content (utf8 for display). `syntax`: grammars by path. */
 export function summarize(d: CommitDiff, generated: Set<string>, syntax = new Map<string, string>()): DiffSummary {
   return {
@@ -213,6 +317,12 @@ export async function fileBytes(git: Git, f: FileDiff, side: 'old' | 'new'): Pro
   return (await git.readObjects([sha])).get(sha)?.data ?? null;
 }
 
+/**
+ * A working-tree file's size in bytes as it was listed (work.ts looks at each untracked file), so
+ * `fileSizes` doesn't look again: 0.5s of lstat for 100k untracked files.
+ */
+export const sizeOnDisk = new WeakMap<FileDiff, number>();
+
 /** Sizes in bytes of binary files and images, on each side that has one, by file index. */
 export async function fileSizes(git: Git, d: CommitDiff): Promise<Map<number, { oldSize?: number; newSize?: number }>> {
   const out = new Map<number, { oldSize?: number; newSize?: number }>();
@@ -240,7 +350,8 @@ export async function fileSizes(git: Git, d: CommitDiff): Promise<Map<number, { 
       const s: { oldSize?: number; newSize?: number } = {};
       if (hasOld(f) && !absent(f.oldSha)) s.oldSize = sizes.get(f.oldSha);
       if (hasNew(f)) {
-        s.newSize = absent(f.newSha) ? await lstat(onDisk(git, f.path)).then((st) => st.size, () => undefined) : sizes.get(f.newSha);
+        if (!absent(f.newSha)) s.newSize = sizes.get(f.newSha);
+        else s.newSize = sizeOnDisk.get(f) ?? (await lstat(onDisk(git, f.path)).then((st) => st.size, () => undefined));
       }
       out.set(k, s);
     }),

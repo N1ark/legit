@@ -71,10 +71,14 @@ class App {
   loadingOlder = $state(false);
   /** Merges whose commits are listed under them, by SHA (null while loading). */
   expanded = $state.raw<Record<string, MergedCommits | null>>({});
+  /** HEAD and its commits, listed until the first state is in (see `showList`). */
+  private preview = $state.raw<Pick<RepoState, 'head' | 'commits'> | null>(null);
+  /** HEAD's SHA, known with the commits listed before the state is in. */
+  head = $derived(this.repo ? this.repo.head : (this.preview?.head ?? null));
 
   /** Everything the list shows, newest first: the state's commits, older ones, and expanded merges' commits. */
   commits = $derived.by(() => {
-    const base = this.repo?.commits ?? NONE;
+    const base = this.repo?.commits ?? this.preview?.commits ?? NONE;
     const older = this.older && this.older.from === base.at(-1)?.sha ? this.older.commits : NONE;
     // The same list when a refresh changed nothing in it, so what derives from it stays as it is.
     const last = this.listed;
@@ -148,6 +152,7 @@ class App {
       this.anchor = kept.anchor;
       this.keptFor = kept.root ?? null;
     }
+    this.showList();
     await this.refresh();
     if (!kept || !this.repo || this.keptFor === undefined) return;
     // Commits listed under a merge only exist once it's expanded again.
@@ -159,6 +164,20 @@ class App {
       const s = await request<Stashes>('/api/stashes').catch(() => null);
       if (s && [...s.entries, ...s.dropped].some((x) => x.sha === kept.stash?.sha)) this.stash = kept.stash;
     }
+  }
+
+  /**
+   * List HEAD's commits, and show the one selected, before the state is in: it waits for git status,
+   * which takes seconds in a big tree, while the commits take a few milliseconds.
+   */
+  private async showList() {
+    const r = await request<Pick<RepoState, 'head' | 'commits' | 'blocked'>>('/api/commits').catch(() => null);
+    // Mid-rebase (say), the state may well show the conflict rather than a commit: it's waited for.
+    if (this.repo || !r?.commits.length || r.blocked) return;
+    this.preview = r;
+    if (!this.selected.length) [this.selected, this.anchor] = [[r.commits[0].sha], r.commits[0].sha];
+    if (this.selected.length === 1 && this.bySha.has(this.selected[0])) this.prefetch(this.selected[0]);
+    this.loadAvatars(this.people.map((p) => p.email));
   }
 
   /** What views asked to keep (see `keep`) and what they left (see `restore`). */
@@ -254,6 +273,15 @@ class App {
     this.fetched = { text, repo: this.repo! };
   }
 
+  /**
+   * Show the state an operation run outside `op` brought back (staging, as picks are made) instead of
+   * asking for it again; with a refresh on its way (which may have started before it), that refresh is waited for as before.
+   */
+  took(r: OpResult) {
+    if (this.gone || this.busy || this.refreshing) return void this.refresh();
+    this.applyResult(r);
+  }
+
   private setRepo(repo: RepoState, focus?: string[]) {
     const first = !this.repo;
     // Kept by another repository's page on this origin (its port used again): none of it applies here.
@@ -262,10 +290,11 @@ class App {
     }
     // A merge (or rebase...) that just stopped: show its conflicts.
     const conflictStarted = !!repo.conflict && !this.repo?.conflict;
-    repo.commits = keepCommits(this.repo?.commits, repo.commits);
+    repo.commits = keepCommits(this.repo?.commits ?? this.preview?.commits, repo.commits);
     const older = carryOlder(this.repo?.commits ?? NONE, this.older, repo.commits);
     if (older) this.older = older;
     this.repo = repo;
+    this.preview = null;
     this.loadAvatars(this.people.map((p) => p.email));
     const shas = new Set(this.commits.map((c) => c.sha));
     if (this.hasWork) shas.add(WORK);
@@ -278,8 +307,8 @@ class App {
     if (first && sel.length === 1 && sel[0] !== WORK) this.prefetch(sel[0]);
   }
 
-  /** Load the next page of older history (the list calls this when scrolled near its end). */
-  async loadOlder(retry = false) {
+  /** Load the next page of older history (the list calls this when scrolled near its end), or the next `n` commits. */
+  async loadOlder(retry = false, n = OLDER_PAGE) {
     const from = this.repo?.commits.at(-1)?.sha;
     if (!from || this.atEnd) return;
     const cur = this.older?.from === from ? this.older : null;
@@ -290,14 +319,14 @@ class App {
     if (this.olderFailed?.sha === last.sha && (!retry || Date.now() - this.olderFailed.at < 3000)) return;
     this.olderFor = last.sha;
     this.loadingOlder = true;
-    const page = this.fetchOlder(from, cur, last);
+    const page = this.fetchOlder(from, cur, last, n);
     this.olderPage = page;
     return page;
   }
 
-  private async fetchOlder(from: string, cur: typeof this.older, last: CommitInfo) {
+  private async fetchOlder(from: string, cur: typeof this.older, last: CommitInfo, n: number) {
     try {
-      const r = await request<OlderCommits>(`/api/older/${last.sha}${last.pushed ? '?pushed=1' : ''}`);
+      const r = await request<OlderCommits>(`/api/older/${last.sha}?n=${n}${last.pushed ? '&pushed=1' : ''}`);
       // History changed meanwhile: the next call starts over from the new oldest commit.
       if (this.repo?.commits.at(-1)?.sha !== from || (this.older?.from === from ? this.older : null) !== cur) return;
       this.older = { from, commits: [...(cur?.commits ?? []), ...r.commits], more: r.more };
@@ -335,9 +364,12 @@ class App {
       toast.error(at.merged ? `${what} itself: a merge brought it in.` : `${what}.`);
       return false;
     }
-    // Stops at a page that fails (it said why), and once the branch moves.
-    for (let pages = Math.ceil(at.index / OLDER_PAGE) + 2; !this.bySha.has(at.sha) && !this.atEnd && pages > 0; pages--) {
-      await this.loadOlder(true);
+    // Down to it at once (and a page past it), not a page at a time: a page takes as long to ask for as thousands of commits
+    // take to read. Stops at a page that fails (it said why), and once the branch moves.
+    for (let tries = Math.ceil(at.index / OLDER_MAX) + 2; !this.bySha.has(at.sha) && !this.atEnd && tries > 0; tries--) {
+      const [base, older] = [this.repo?.commits ?? NONE, this.older];
+      const listed = base.length + (older && older.from === base.at(-1)?.sha ? older.commits.length : 0);
+      await this.loadOlder(true, Math.min(OLDER_MAX, Math.max(0, at.index - listed + 1) + OLDER_PAGE));
       if (this.olderFailed || this.repo?.head !== head) return false;
     }
     if (!this.bySha.has(at.sha)) {
@@ -804,16 +836,23 @@ class App {
     );
     if (!need.length) return;
     for (const e of need) this.avatarsPending.add(e);
-    request<Record<string, string | null>>('/api/avatars', { emails: need })
-      .then((r) =>
-        Promise.all(
+    this.askAvatars(need);
+  }
+
+  /** Ask for `emails`' avatars; those GitHub is still being asked about aren't in the answer, and are asked for again. */
+  private askAvatars(emails: string[]) {
+    request<Record<string, string | null>>('/api/avatars', { emails })
+      .then((r) => {
+        const later = emails.filter((e) => !(e in r));
+        if (later.length) this.askAvatars(later);
+        return Promise.all(
           Object.entries(r).map(async ([email, url]) => {
             this.gotAvatar(email, (url && (await preloadAvatar(url))) || null);
+            this.avatarsPending.delete(email);
           }),
-        ),
-      )
-      .catch(() => {})
-      .finally(() => need.forEach((e) => this.avatarsPending.delete(e)));
+        );
+      })
+      .catch(() => emails.forEach((e) => this.avatarsPending.delete(e)));
   }
 
   /** Bumped whenever files or the index change, so the changes view reloads. */
@@ -957,9 +996,13 @@ class App {
     this.fetching = true;
     this.userFetching = !background;
     this.fetchTried = Date.now();
+    let moved = true;
     try {
-      await request<SyncResult>('/api/fetch', {});
+      const r = await request<{ moved: boolean; fetchedAt: number | null }>('/api/fetch', {});
       this.fetchError = null;
+      moved = r.moved;
+      // Nothing moved (most fetches): only when it last happened changed, so the state isn't loaded again for it.
+      if (!moved && this.repo) this.repo = { ...this.repo, fetchedAt: r.fetchedAt };
       return true;
     } catch (e) {
       this.fetchError = e instanceof Error ? e.message : String(e);
@@ -967,8 +1010,7 @@ class App {
       return false;
     } finally {
       this.fetching = this.userFetching = false;
-      // The returned state may be older than one an operation applied meanwhile.
-      await this.refresh();
+      if (moved) await this.refresh();
     }
   }
 
@@ -995,9 +1037,9 @@ class App {
     if (!base) return toast("There's no default branch to rebase on, or you're on it.");
     if (this.repo?.push) {
       this.fetchingBase = which;
-      const fetched = await this.fetchRemote(true).finally(() => (this.fetchingBase = false));
-      if (!fetched) {
-        toast(`${base.name} may not be the latest: ${this.fetchError}`, {
+      const failed = await this.fetchBase(which).finally(() => (this.fetchingBase = false));
+      if (failed) {
+        toast(`${base.name} may not be the latest: ${failed}`, {
           kind: 'error',
           timeout: 15_000,
           action: { label: 'Rebase anyway', run: () => this.rebaseOnBaseNow(which, base.name) },
@@ -1006,6 +1048,21 @@ class App {
       }
     }
     return this.rebaseOnBaseNow(which, base.name);
+  }
+
+  /**
+   * Fetch only the remote the default branch (`which`) is on, then refresh: another remote, slow or out of
+   * reach, doesn't hold the rebase up. Why it failed, if it did.
+   */
+  private async fetchBase(which: 'base' | 'upstreamBase'): Promise<string | null> {
+    try {
+      await request('/api/fetch', { base: which });
+      return null;
+    } catch (e) {
+      return (this.fetchError = e instanceof Error ? e.message : String(e));
+    } finally {
+      await this.refresh();
+    }
   }
 
   /** `name`: what was asked for, in case the fetch made it no longer worth showing (upstream's caught up with main). */
@@ -1095,8 +1152,9 @@ export const EDITING = 'editing';
 export const app = new App();
 
 const NONE: CommitInfo[] = [];
-/** Commits in a page of older history (`PAGE` in server/repo.ts). */
+/** Commits in a page of older history, and the most asked for at once (`PAGE` and `MAX_PAGE` in server/repo.ts). */
 const OLDER_PAGE = 200;
+const OLDER_MAX = 20_000;
 
 /**
  * `next`, keeping the commits `prev` already had unchanged (a commit's SHA fixes all but whether

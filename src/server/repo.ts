@@ -13,7 +13,7 @@ import type {
 } from '../shared/types.ts';
 import { baseBranch, upstreamBase } from './base.ts';
 import { localBranches, switchBranch } from './branches.ts';
-import { GITLINK, RENAME_ARGS, applyLines, commitDiff, parseDiff } from './diff.ts';
+import { GITLINK, RENAME_ARGS, applyLines, commitDiff, diffTree, parseDiff } from './diff.ts';
 import { Git, GitError, type Merger, type RawCommit, formatIdent, fromUtf8, parseIdent, toUtf8 } from './git.ts';
 import { pickGithubRepo } from './github.ts';
 import { issueRepo } from './gh/context.ts';
@@ -21,9 +21,10 @@ import { knownPr } from './gh/pulls.ts';
 import { BAD_IDENT, buildMessage, parseMessage } from './message.ts';
 import { runWithProgress } from './progress.ts';
 import { pruneRefs } from './retention.ts';
+import { treeWithRecords } from './trees.ts';
 import { STASH_NOTE, fetchFrom, networkEnv, syncState } from './sync.ts';
 import { stashDiff, stashFor } from './stash.ts';
-import { stagingOf, workCounts, workDiff } from './work.ts';
+import { shownWork, stagingOf, workCounts, workDiff } from './work.ts';
 import { emit, restage } from './staging.ts';
 import { ASIDE, autostash, moveWork, restoreAutostash } from './carry.ts';
 import { followSubmodules, submoduleSnapshot } from './follow.ts';
@@ -31,8 +32,9 @@ import { followSubmodules, submoduleSnapshot } from './follow.ts';
 /** How many commits to show, and how many past the first merge (not editable). */
 const LIMIT = 1000;
 const PAST_MERGE = 20;
-/** How many older commits each scroll loads, and how many of a merge's commits are listed. */
+/** How many older commits each scroll loads (at most, when asked for more: going to one far down), and how many of a merge's commits are listed. */
 const PAGE = 200;
+const MAX_PAGE = 20_000;
 const MERGED = 500;
 const BACKUPS = 'refs/legit/backups';
 /** Parsed diffs kept, and about how much memory they may take together. */
@@ -107,6 +109,14 @@ interface RefView {
 const remoteOf = (view: RefView, names: string[]) =>
   view.remote && names.includes(view.remote) ? view.remote : names.includes('origin') ? 'origin' : (names[0] ?? null);
 
+/** For `exclusive`: the operation writes commits. */
+const WRITES = { commits: true };
+/**
+ * And it only moves HEAD to a commit with the very same files (rewording, splitting: never handed
+ * to git rebase), so the index, and the submodules it says, can't change.
+ */
+const KEEPS_FILES = { commits: true, follow: false };
+
 /** What the commit list shows of a commit. `local`: SHAs not on any remote-tracking branch. */
 export function info(c: RawCommit, local: Set<string>, editable: boolean): CommitInfo {
   let parsed = parsedCommits.get(c);
@@ -174,30 +184,52 @@ export class Repo {
    * Serialise mutating operations. Submodules then follow what the operation did to their commits
    * in the index (follow.ts); `follow: false` for those that only change the index on purpose (staging).
    */
-  exclusive<T>(fn: () => Promise<T>, opts: { follow?: boolean } = {}): Promise<T> {
+  exclusive<T>(fn: () => Promise<T>, opts: { follow?: boolean; commits?: boolean } = {}): Promise<T> {
     const p = this.queue.then(async () => {
-      const before = opts.follow === false ? null : await submoduleSnapshot(this.git).catch(() => null);
-      if (!before) return fn();
-      let r: T;
-      try {
-        r = await fn();
-      } catch (e) {
-        const { notes } = await followSubmodules(before);
-        this.notes.push(...notes);
-        throw e;
+      // `commits`: it writes commits, whose committer is asked for now, alongside the look at submodules.
+      if (opts.commits) {
+        const ident = this.git.committerIdent();
+        ident.catch(() => {});
+        this.identAhead = ident;
       }
-      const { notes, moved } = await followSubmodules(before);
-      if (!notes.length && !moved) return r;
-      // An operation's result says how things are, notes included: as they are now.
-      if (r && typeof r === 'object' && 'state' in r) {
-        const o = r as { state: unknown; note?: string };
-        if (moved) o.state = await this.state().catch(() => o.state);
-        if (notes.length) o.note = [o.note, ...notes].filter(Boolean).join(' ');
-      } else this.notes.push(...notes);
-      return r;
+      try {
+        return await this.following(fn, opts.follow !== false);
+      } finally {
+        this.identAhead = null;
+      }
     });
     this.queue = p.catch(() => {});
     return p;
+  }
+
+  /** The committer of the commits the running operation writes, asked for as it started (see `exclusive`). */
+  private identAhead: Promise<string> | null = null;
+
+  committer(): Promise<string> {
+    return this.identAhead ?? this.git.committerIdent();
+  }
+
+  /** `fn()`, then submodules follow what it did to their commits in the index (when `follow`). */
+  private async following<T>(fn: () => Promise<T>, follow: boolean): Promise<T> {
+    const before = !follow ? null : await submoduleSnapshot(this.git).catch(() => null);
+    if (!before) return fn();
+    let r: T;
+    try {
+      r = await fn();
+    } catch (e) {
+      const { notes } = await followSubmodules(before);
+      this.notes.push(...notes);
+      throw e;
+    }
+    const { notes, moved } = await followSubmodules(before);
+    if (!notes.length && !moved) return r;
+    // An operation's result says how things are, notes included: as they are now.
+    if (r && typeof r === 'object' && 'state' in r) {
+      const o = r as { state: unknown; note?: string };
+      if (moved) o.state = await this.state().catch(() => o.state);
+      if (notes.length) o.note = [o.note, ...notes].filter(Boolean).join(' ');
+    } else this.notes.push(...notes);
+    return r;
   }
 
   async head(): Promise<string | null> {
@@ -224,7 +256,7 @@ export class Repo {
     const refs = Promise.all([this.refView(branch), this.git.remotes()]);
     const pushing = head && branch ? refs.then(([view, remotes]) => this.pushInfo(branch, view, remotes.names)) : Promise.resolve(null);
     const basing = refs.then(([view, remotes]) => baseBranch(this.git, branch, head, { remote: remoteOf(view, remotes.names), refs: view.remotes }));
-    const [[, remotes], { counts: work }, sync, stashed, push, canUndo, canRedo, base, upstreamMain, unpushed, commits, github] = await Promise.all([
+    const [[, remotes], { counts: work }, sync, stashed, push, canUndo, canRedo, base, upstreamMain, commits, github] = await Promise.all([
       refs,
       counting,
       syncState(this, counting.then((c) => c.unmerged)),
@@ -234,8 +266,7 @@ export class Repo {
       this.applies(stacks.redo.at(-1), 'before', head),
       basing,
       branch ? Promise.all([refs, basing]).then(([[view, remotes], b]) => upstreamBase(this.git, head, b, remoteOf(view, remotes.names), view.remotes)) : null,
-      head ? refs.then(([view]) => this.unpushed(head, LIMIT, view)) : [],
-      head ? this.git.firstParent(head, LIMIT).then((list) => this.git.loadCommits(list)) : [],
+      head ? refs.then(([view]) => this.listing(head, view)) : [],
       Promise.all([refs, pushing]).then(([[, r], p]) => issueRepo(r.urls, p?.remote)),
     ]);
     const state: RepoState = {
@@ -243,7 +274,7 @@ export class Repo {
       name: basename(this.git.root),
       branch,
       head,
-      commits: [],
+      commits: [...commits],
       blocked: head ? this.blocked() : 'This branch has no commits yet.',
       canUndo,
       canRedo,
@@ -256,17 +287,41 @@ export class Repo {
       base,
       upstreamBase: upstreamMain,
     };
-    if (!head) return state;
-
-    const local = new Set(unpushed);
-    let editable = true;
-    let past = 0;
-    for (const c of commits) {
-      if (c.parents.length > 1) editable = false;
-      if (!editable && past++ > PAST_MERGE) break;
-      state.commits.push(info(c, local, editable));
-    }
     return state;
+  }
+
+  /**
+   * HEAD's commits as the list shows them, ahead of the rest of the state, which waits for git status
+   * (seconds, in a big tree): the page shows them as soon as they're in.
+   */
+  async commitList(): Promise<Pick<RepoState, 'head' | 'commits' | 'blocked'>> {
+    const { head } = await this.git.headState();
+    if (!head) return { head, commits: [], blocked: 'This branch has no commits yet.' };
+    return { head, commits: [...(await this.listing(head, await this.remoteRefs()))], blocked: this.blocked() };
+  }
+
+  /**
+   * The commits `state()` lists, newest first: the first-parent history down to a little past its first
+   * merge. Kept while HEAD and the remotes don't move, so the state and `commitList` asked together share it.
+   */
+  private listing(head: string, view: Pick<RefView, 'remotes' | 'fingerprint'>): Promise<CommitInfo[]> {
+    return this.git.memo(
+      `listing ${head} ${view.fingerprint}`,
+      async () => {
+        const [unpushed, commits] = await Promise.all([this.unpushed(head, LIMIT, view), this.git.firstParent(head, LIMIT).then((list) => this.git.loadCommits(list))]);
+        const local = new Set(unpushed);
+        const out: CommitInfo[] = [];
+        let editable = true;
+        let past = 0;
+        for (const c of commits) {
+          if (c.parents.length > 1) editable = false;
+          if (!editable && past++ > PAST_MERGE) break;
+          out.push(info(c, local, editable));
+        }
+        return out;
+      },
+      true,
+    );
   }
 
   /** The branch's upstream, and every remote-tracking ref (read again only once they may have changed: see `remotesStamp`). */
@@ -347,7 +402,7 @@ export class Repo {
    * Of the first `n` commits of `sha`'s first-parent history, those on no remote-tracking branch
    * (`rev-list --first-parent --max-count=<n> <sha> --not --remotes`), cached while the remotes don't move.
    */
-  private unpushed(sha: string, n: number, view: RefView): Promise<string[]> {
+  private unpushed(sha: string, n: number, view: Pick<RefView, 'remotes' | 'fingerprint'>): Promise<string[]> {
     if (!view.remotes.size) return this.git.firstParent(sha, n);
     return this.git.memo(
       `unpushed ${sha} ${n} ${view.fingerprint}`,
@@ -359,18 +414,20 @@ export class Repo {
   /**
    * First-parent history older than `sha` (the oldest commit shown so far), newest first.
    * It's never editable: it's past what `state()` lists. `pushed`: `sha` is on a remote, so all of it is.
+   * `n` commits, a page by default.
    */
-  async older(sha: string, pushed = false): Promise<OlderCommits> {
+  async older(sha: string, pushed = false, n = PAGE): Promise<OlderCommits> {
+    const page = Math.max(1, Math.min(MAX_PAGE, Math.floor(n) || PAGE));
     // Walked from `sha` itself, so a shallow clone's boundary ends the history instead of naming a parent it doesn't have.
     const [walk, unpushed] = await Promise.all([
-      this.git.firstParent(sha, PAGE + 2),
-      pushed ? '' : this.git.text(['rev-list', '--first-parent', `--max-count=${PAGE + 2}`, sha, '--not', '--remotes']),
+      this.git.firstParent(sha, page + 2),
+      pushed ? '' : this.git.text(['rev-list', '--first-parent', `--max-count=${page + 2}`, sha, '--not', '--remotes']),
     ]);
     const list = walk.slice(1);
     if (!list.length) return { commits: [], more: false };
     const local = new Set(unpushed.split('\n'));
     const commits = await this.git.loadCommits(list);
-    return { commits: commits.slice(0, PAGE).map((c) => info(c, local, false)), more: commits.length > PAGE };
+    return { commits: commits.slice(0, page).map((c) => info(c, local, false)), more: commits.length > page };
   }
 
   /** Commit `rev` (a SHA, a tag, `HEAD~3`…), and where it is in HEAD's first-parent history, if it's there. */
@@ -447,6 +504,11 @@ export class Repo {
       : sha.startsWith('q') ? this.squashDiff(sha)
       : sha.startsWith('r') ? this.rangeDiff(sha)
       : commitDiff(this.git, sha);
+    this.keepDiff(sha, diff);
+    return diff;
+  }
+
+  private keepDiff(sha: string, diff: Promise<CommitDiff>) {
     const entry = { diff, bytes: 0 };
     this.diffs.set(sha, entry);
     diff.then(
@@ -459,7 +521,18 @@ export class Repo {
       },
       () => this.diffs.get(sha) === entry && this.diffs.delete(sha),
     );
-    return diff;
+  }
+
+  /**
+   * A commit rewritten with its tree and its parent's kept (a new message, a commit below it
+   * reworded) has the same diff: the one worked out for the old SHA is the new one's too, so the
+   * view of it (opened at once after editing its message) needn't wait for git again.
+   */
+  private sameDiffs(pairs: [string, string][]) {
+    for (const [from, to] of pairs) {
+      const had = this.diffs.get(from);
+      if (had && !this.diffs.has(to)) this.keepDiff(to, had.diff.then((d) => ({ ...d, sha: to })));
+    }
   }
 
   /** Drop parsed diffs, least recently used first, down to `max` of them and about `budget` bytes, but never `keep`. */
@@ -500,7 +573,7 @@ export class Repo {
     // One run of consecutive commits squashes to its newest's tree, whatever merges it holds.
     if (runs.length === 1) {
       const from = (await this.mergedBaseSide(list)) ?? list[0].parents[0] ?? this.git.emptyTree;
-      const { out } = await this.git.run(['diff-tree', ...RENAME_ARGS, from, list.at(-1)!.sha]);
+      const out = await diffTree(this.git, [from, list.at(-1)!.sha]);
       return parseDiff(out.toString('latin1'), key);
     }
     let tree = list[0].tree;
@@ -519,7 +592,7 @@ export class Repo {
     } finally {
       merger.close();
     }
-    const { out } = await this.git.run(['diff-tree', ...RENAME_ARGS, list[0].parents[0] ?? this.git.emptyTree, tree]);
+    const out = await diffTree(this.git, [list[0].parents[0] ?? this.git.emptyTree, tree]);
     return parseDiff(out.toString('latin1'), key);
   }
 
@@ -587,9 +660,7 @@ export class Repo {
     }
     // Many paths are filtered from the whole diff rather than passed to git, as are paths that aren't UTF-8 (arguments are).
     const few = paths && paths.length <= 1000 && paths.every((p) => fromUtf8(toUtf8(p)) === p) ? paths.map(toUtf8) : null;
-    const { out } = await this.git.run(
-      [...(few ? ['--literal-pathspecs'] : []), 'diff-tree', ...RENAME_ARGS, from, to, ...(few ? ['--', ...few] : [])],
-    );
+    const out = await diffTree(this.git, [from, to, ...(few ? ['--', ...few] : [])], RENAME_ARGS, few ? ['--literal-pathspecs'] : []);
     const d = parseDiff(out.toString('latin1'), key);
     if (!paths || few) return d;
     const keep = new Set(paths);
@@ -605,11 +676,14 @@ export class Repo {
    */
   private async rewrite(label: string, chain: RawCommit[], k: number, items: Item[], keepsTree: boolean): Promise<string[]> {
     const base = chain[k].parents[0] ?? null;
-    const committer = await this.git.committerIdent();
+    const committer = await this.committer();
     let parent = base;
     let parentTree = await this.git.treeOf(base);
     const out: string[] = [];
+    const same: [string, string][] = [];
     const merger = this.git.merger();
+    // Many commits are written as one pack.
+    this.git.packNext();
     try {
       for (const item of items.toReversed()) {
         const c = item.src;
@@ -635,6 +709,7 @@ export class Repo {
               extra: item.message ? c.extra.filter((h) => !h.startsWith('encoding ')) : c.extra,
               message: item.message ?? c.message,
             });
+        if (sha !== c.sha && tree === c.tree && parentTree === (await this.git.treeOf(c.parents[0] ?? null))) same.push([c.sha, sha]);
         out.push(sha);
         parent = sha;
         parentTree = tree;
@@ -650,6 +725,7 @@ export class Repo {
     await this.verify(base, tip, out);
     await this.moveHead(chain[0].sha, tip, label);
     await this.record({ label, before: chain[0].sha, after: tip });
+    this.sameDiffs(same);
     return out.reverse();
   }
 
@@ -788,7 +864,7 @@ export class Repo {
       items[k].author = formatIdent({ ...orig, name: fromUtf8(name), email: fromUtf8(email) });
       const shas = await this.rewrite('edit', chain, k, items, true);
       return this.result(await this.state(), chain.slice(0, k + 1).map((c, i) => [c, shas[i]]), [shas[k]]);
-    });
+    }, KEEPS_FILES);
   }
 
   split(req: SplitRequest): Promise<OpResult> {
@@ -817,7 +893,7 @@ export class Repo {
       const renamed: [RawCommit, string][] = chain.slice(0, k).map((x, i) => [x, shas[i]]);
       renamed.push([c, origSha]);
       return this.result(await this.state(), renamed, [origSha]);
-    });
+    }, KEEPS_FILES);
   }
 
   /** A selection (paths in UTF-8) as a test of whether change `i` of `path` is picked; refuses an empty one. */
@@ -850,7 +926,7 @@ export class Repo {
       const picked = Repo.picker(req.selection, 'remove', diff);
       const tree = await this.buildTree(c, diff, (path, i) => !picked(path, i));
       return this.retree('remove changes', chain, k, tree);
-    });
+    }, WRITES);
   }
 
   /**
@@ -894,7 +970,7 @@ export class Repo {
       const tree = await this.treeWith(c.tree, [`${f.newMode} ${sha}\t${f.path}`]);
       const what = req.text === null ? 'delete line' : 'edit line';
       return this.retree(count > 1 ? `${what}s` : what, chain, k, tree);
-    });
+    }, WRITES);
   }
 
   /**
@@ -917,7 +993,7 @@ export class Repo {
         tree,
         parents: base ? [base] : [],
         author: c.author,
-        committer: await this.git.committerIdent(),
+        committer: await this.committer(),
         extra: c.extra,
         message: c.message,
       });
@@ -1027,8 +1103,17 @@ export class Repo {
     return this.treeWith(await this.git.treeOf(c.parents[0] ?? null), records);
   }
 
-  /** `base` with index records ("mode sha\tpath"; mode 0 deletes) applied, through a throwaway index. */
+  /**
+   * `base` with index records ("mode sha\tpath"; mode 0 deletes) applied, as a throwaway index would
+   * make it: in memory where that's sure to come out the same (see trees.ts), else through one.
+   */
   private async treeWith(base: string, records: string[]): Promise<string> {
+    const tree = await treeWithRecords(this.git, base, records);
+    if (tree) {
+      // Replayed through merge-tree next, which reads it.
+      await this.git.flush();
+      return tree;
+    }
     const index = join(tmpdir(), `legit-index-${randomBytes(6).toString('hex')}`);
     const env = { GIT_INDEX_FILE: index };
     try {
@@ -1065,7 +1150,7 @@ export class Repo {
           tree: last.tree,
           parents: last.parents,
           author: chain[k].author,
-          committer: await this.git.committerIdent(),
+          committer: await this.committer(),
           extra: chain[k].extra.filter((h) => !h.startsWith('encoding ')),
           message: target.message!,
         });
@@ -1079,10 +1164,15 @@ export class Repo {
       };
       const shas = await this.rewriteOrStop('squash', chain, k, [...kept.map((src) => ({ src })), target], true, todo);
       if (!shas) return this.result(await this.state(), [], []);
+      // Commits next to each other squash to their newest's files on their oldest's parent: the diff the squash view showed (see `squashDiff`).
+      const newest = chain[rest.at(-1)!];
+      if (idx.every((i, j) => !j || i === idx[j - 1] - 1) && (await this.git.commit(shas.at(-1)!)).tree === newest.tree) {
+        this.sameDiffs([[`q${newest.sha}-${chain[k].sha}`, shas.at(-1)!]]);
+      }
       const renamed: [RawCommit, string][] = kept.map((c, i) => [c, shas[i]]);
       for (const i of idx) renamed.push([chain[i], shas.at(-1)!]);
       return this.result(await this.state(), renamed, [shas.at(-1)!]);
-    });
+    }, WRITES);
   }
 
   reorder(req: ReorderRequest): Promise<OpResult> {
@@ -1100,7 +1190,7 @@ export class Repo {
       const shas = await this.rewriteOrStop('reorder', chain, k, moved.map((src) => ({ src })), true, todo);
       if (!shas) return this.result(await this.state(), [], []);
       return this.result(await this.state(), moved.map((c, i) => [c, shas[i]]), []);
-    });
+    }, WRITES);
   }
 
   drop(req: DropRequest): Promise<OpResult> {
@@ -1121,7 +1211,7 @@ export class Repo {
       const shas = await this.rewriteOrStop('drop', chain, k, kept.map((src) => ({ src })), false, todo);
       if (!shas) return this.result(await this.state(), [], []);
       return this.result(await this.state(), kept.map((c, i) => [c, shas[i]]), []);
-    });
+    }, WRITES);
   }
 
   /** `m` can be undone (`side` 'after') or redone ('before'): what it moved is still where it left it. */
@@ -1212,7 +1302,7 @@ export class Repo {
     await this.idle();
     const head = await this.head();
     if (!head) throw new GitError('This branch has no commits yet.');
-    const { diff, index } = await workDiff(this.git, '');
+    const { diff, index } = await shownWork(this.git);
     return this.snapshot(`work:${index}`, diff);
   }
 

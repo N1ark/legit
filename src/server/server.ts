@@ -4,14 +4,14 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { basename, extname, join, normalize, sep } from 'node:path';
-import { fileBytes, fileContent, fileSizes, oldLines, summarize } from './diff.ts';
+import { fileBytes, fileContent, fileSizes, oldLines, precount, summarize } from './diff.ts';
 import { imageType, renderKind } from '../shared/files.ts';
 import { avatars } from './avatars.ts';
 import './gh/mock/index.ts';
 import { githubRoute, warmGithub } from './gh/routes.ts';
 import {
   checkoutRemote, createBranch, deleteBranch, deleteRemoteBranch, deletedBranches, remoteBranches, renameBranch, restoreBranch,
-  deleteBranches, deleteRemoteBranches, remotes, setUpstream, unsetUpstream,
+  deleteBranches, deleteRemoteBranches, localBranches, remotes, setUpstream, unsetUpstream,
 } from './branches.ts';
 import { stash, stashApply, stashDrop, stashPop, stashes } from './stash.ts';
 import { discard, discarded, restoreDiscarded } from './discard.ts';
@@ -25,14 +25,15 @@ import { log, logText } from './log.ts';
 import { profiled, serverTiming, watch } from './profile.ts';
 import { branchCommits, cherryPick, copyTo } from './pick.ts';
 import { onProgress } from './progress.ts';
-import { type TreeWatch, watchTree } from './watch.ts';
+import { type TreeWatch, foldPaths, watchTree } from './watch.ts';
+import { unwatchWork, watchWork, workChanged } from './work.ts';
 import {
   abortOp, conflictDiff, continueOp, fetchRemote, markResolved, mergeBranch, resolveBlock, resolveSubmodule, unresolveBlock, pull, rebaseBranch, rebuildBranch, rebuildPlan,
 } from './sync.ts';
 import { addWorktree, fallbackWorktrees, findWorktree, removeWorktree, worktrees } from './worktrees.ts';
 import { cloneInfo, cloneRepo, cloned } from './clone.ts';
 import { checkoutPr } from './gh/checkout.ts';
-import type { CommitDiff, FileContents, RepoGone, SettingsInfo } from '../shared/types.ts';
+import type { CommitDiff, FileContents, RepoGone, RepoState, SettingsInfo } from '../shared/types.ts';
 import type { Repo } from './repo.ts';
 import { submoduleGitDir, subDir } from './submodules.ts';
 import { submoduleLog, submodulePaths } from './submodules.ts';
@@ -130,9 +131,19 @@ const MAX_SUMMARY_BYTES = 16 * 1024 * 1024;
 const IDLE_SUMMARIES = 20;
 const IDLE_SUMMARY_BYTES = 2 * 1024 * 1024;
 const IDLE_MS = 60_000;
+/**
+ * The state worked out ahead for a page coming back (see `ahead`): once things are quiet this long, and not more
+ * often than every `AHEAD_EVERY`, twice as long after each time (files changing now and then in a repository
+ * nobody looks at don't keep it busy), up to `AHEAD_MAX`.
+ */
+const AHEAD_QUIET = 1000;
+const AHEAD_EVERY = 10_000;
+const AHEAD_MAX = 30 * 60_000;
 
-/** Most changed paths checked for being ignored at once; past that, a change is just assumed to count. */
+/** Most changed paths checked for being ignored at once; past that, their folders are (see `foldPaths`). */
 const MAX_CHECKED = 2000;
+/** How soon after a file changes uncommitted changes are looked at again (an editor's save is over by then). */
+const FIRST_LOOK = 60;
 
 /** Reads that never take the index lock, so they never get in the way of the user's git. */
 const NO_LOCKS = { GIT_OPTIONAL_LOCKS: '0' };
@@ -162,6 +173,13 @@ const SUB_GIT_STATE = /(?:^.+[\\/]\.git|(?:^|[\\/])modules[\\/].+)[\\/](?:HEAD|i
 /** Submodules' git dirs in a git dir's modules folder, without what's big and busy in them. */
 const MODULES = /^modules(?:[\\/]|$)/;
 const NOT_STATE = /[\\/](?:objects|logs|hooks|lfs|info|worktrees)(?:[\\/]|$)/;
+/**
+ * What in a git dir can't change what's uncommitted: objects, reflogs, and refs other than branches;
+ * and the index, which work.ts checks itself (by its stat) before giving a look at it again.
+ */
+const NOT_WORK = /^(?:objects|logs|refs[\\/](?:remotes|tags|legit|worktree[\\/]legit)|FETCH_HEAD$|index(?:\.lock)?$)(?:[\\/]|$)/;
+/** Operations that change only the index (staging): what's looked at after them is new by the index's stat, and stays so. */
+const INDEX_ONLY = new Set(['/api/stage', '/api/unstage']);
 
 export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close: () => void }> {
   warmGithub(repo);
@@ -179,7 +197,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
   // pages are told where to go instead. Checked as files change, as requests come and fail, and now and then.
   let gone: Promise<RepoGone> | null = null;
   const watchers: TreeWatch[] = [];
-  const stopWatching = () => watchers.splice(0).forEach((w) => w.stop());
+  const stopWatching = () => (unwatchWork(repo.git), watchers.splice(0).forEach((w) => w.stop()));
   const isGone = (): boolean => {
     if (gone) return true;
     if (!repo.gone()) return false;
@@ -226,16 +244,21 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
   // coming straight after each look (a build, an install), less and less often, down to every 2 s.
   // Changes only to ignored files (build output, node_modules) can't change what's uncommitted, so they don't count.
   let workTimer: NodeJS.Timeout | undefined;
-  let workDelay = 250;
+  let workDelay = FIRST_LOOK;
   let workAt = 0;
   let changed = new Set<string>();
   let anyChange = false;
   const notifyWork = (path?: string) => {
-    if (path === undefined || changed.size >= MAX_CHECKED) anyChange = true;
-    else changed.add(path);
+    if (path === undefined) anyChange = true;
+    else if (!anyChange && changed.add(path).size > MAX_CHECKED) {
+      // So many (a build): their folders are checked instead, an ignored one holding nothing that counts.
+      const folders = foldPaths(changed, MAX_CHECKED / 2);
+      if (folders) changed = folders;
+      else anyChange = true;
+    }
     if (workTimer) return;
     const before = workDelay;
-    workDelay = Date.now() - workAt < 100 ? Math.min(workDelay * 2, 2000) : 250;
+    workDelay = Date.now() - workAt < 100 ? Math.min(workDelay * 2, 2000) : FIRST_LOOK;
     // Noted once each time it happens: every look at uncommitted changes then may be slow to come.
     if (workDelay === 2000 && before < 2000) {
       const sample = path ?? [...changed][0];
@@ -255,9 +278,12 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     if (root !== repo.git.root) return;
     for (const c of clients) c.write(`event: progress\ndata: ${JSON.stringify(p)}\n\n`);
   });
+  /** Counts every event the watches below see, ignored or not, and every request that may change something (see `ahead`). */
+  let changes = 0;
   // Out of watches (too many folders for the system's limit): the page is told to look again whenever it's focused.
   let blind = false;
   const lost = (e: Error) => {
+    unwatchWork(repo.git);
     if (isGone()) return;
     if (!blind) log(`Changes made outside legit won't show until the window is focused: ${e.message}`);
     blind = true;
@@ -269,10 +295,14 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     clearTimeout(rescanTimer);
     rescanTimer = setTimeout(() => tree.rescan(), 500);
   };
+  // Uncommitted changes looked at before this can be given again until something changes (see work.ts).
+  watchWork(repo.git);
   const tree = watchTree(
     repo.git.root,
     (rel) => !NESTED_GIT.test(rel) || SUB_GIT_DIRS.test(rel),
     (name) => {
+      happened();
+      workChanged(repo.git);
       if (name !== undefined && NESTED_GIT.test(name)) {
         // A submodule's commit or checkout changing changes how it shows here (another repository's doesn't).
         if (SUB_GIT_STATE.test(name) && !name.endsWith('.lock')) {
@@ -297,6 +327,9 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
         d,
         (rel) => /^(refs|rebase-merge|rebase-apply|info)(\/|$)/.test(rel) || (MODULES.test(rel) && !NOT_STATE.test(rel)),
         (name = '') => {
+          happened();
+          // Objects, reflogs and refs other than branches change nothing uncommitted.
+          if (!NOT_WORK.test(name)) workChanged(repo.git);
           // A pull request fetched to be read (gh/prdiff.ts) changes nothing shown.
           if (name.endsWith('.lock') || /^refs[\\/]worktree[\\/]legit[\\/]pull[\\/]/.test(name)) return;
           if (MODULES.test(name)) {
@@ -309,6 +342,52 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       ),
     );
   }
+
+  // The state a page asks for first, worked out ahead: as the server starts (while the window opens, or the
+  // browser, and the page loads) and a moment after its pages have left (the app keeps the server for coming
+  // back). It's handed out only if nothing happened since it began (`changes`), and the watches still work;
+  // otherwise the state is worked out afresh, as it always is once a page is there.
+  let ahead: { changes: number; state: Promise<RepoState | null> } | null = null;
+  let aheadTimer: NodeJS.Timeout | undefined;
+  let aheadAt = 0;
+  let aheadEvery = AHEAD_EVERY;
+  const workAhead = () => {
+    aheadTimer = undefined;
+    if (clients.size || gone || blind) return;
+    if (aheadAt) aheadEvery = Math.min(aheadEvery * 2, AHEAD_MAX);
+    aheadAt = Date.now();
+    ahead = { changes, state: repo.state().catch(() => null) };
+    // And the diff of the commit a page shows first (unless it had another selected): HEAD's, which never changes.
+    void repo.git.headState().then(async ({ head }) => head && (await summary(await repo.diff(head)))).catch(() => {});
+  };
+  /** Again once things have been quiet for a moment, and not more often than every `aheadEvery`. */
+  const aheadSoon = () => {
+    clearTimeout(aheadTimer);
+    aheadTimer = setTimeout(workAhead, Math.max(AHEAD_QUIET, aheadAt + aheadEvery - Date.now())).unref();
+  };
+  /** A page has been on this server: only then is the state worked out again, for one coming back. */
+  let shown = false;
+  function happened() {
+    changes++;
+    if (shown && !clients.size && !gone) aheadSoon();
+  }
+  /** What the page asking now can be given, if anything: the state worked out ahead, if it's still how things are. */
+  async function takeAhead(): Promise<RepoState | null> {
+    const a = ahead;
+    ahead = null;
+    clearTimeout(aheadTimer);
+    if (!a || a.changes !== changes || blind) return null;
+    const state = await a.state;
+    if (a.changes !== changes || blind || !state) return null;
+    given = changes;
+    return state;
+  }
+  /**
+   * `changes` when a state worked out ahead was last given out. What happened since, a page that wasn't watching
+   * yet is told about once it is: a change made just before (the watches hear of it a moment later) shows.
+   */
+  let given: number | null = null;
+  workAhead();
 
   const ops: Record<string, (body: any) => Promise<unknown>> = {
     edit: (b) => repo.edit(b),
@@ -327,7 +406,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     unstage: (b) => repo.unstage(b),
     commit: (b) => repo.commit(b),
     uncommit: () => repo.uncommit(),
-    fetch: () => fetchRemote(repo),
+    fetch: (b) => fetchRemote(repo, b ?? {}),
     pull: (b) => pull(repo, b),
     merge: (b) => mergeBranch(repo, b),
     rebase: (b) => rebaseBranch(repo, b),
@@ -420,7 +499,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     const paths = d.files.map((f) => f.path);
     // A squash's attributes are its newest commit's, a range's its new side's.
     const source = work ? null : d.sha.replace(/^[sqr]/, '').split(/[-.]/)[0];
-    const [generated, sizes] = await Promise.all([generatedPaths(repo.git, source, paths, settings.collapse), fileSizes(repo.git, d)]);
+    const [generated, sizes] = await Promise.all([generatedPaths(repo.git, source, paths, settings.collapse), fileSizes(repo.git, d), precount(d)]);
     const s = summarize(d, generated, syntaxes(settings.syntax, paths));
     for (const [k, size] of sizes) Object.assign(s.files[k], size);
     // A snapshot's key changes with any file: the UI keeps what it loaded of the others by their tokens.
@@ -467,10 +546,12 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       req.on('close', () => (clients.delete(res), leaveIfUnwatched(), idleSoon()));
       return;
     }
-    if (path === '/api/state') return send(res, 200, await repo.state());
+    if (path === '/api/state') return send(res, 200, (await takeAhead()) ?? (await repo.state()));
+    if (path === '/api/commits') return send(res, 200, await repo.commitList());
     if (path === '/api/backups') return send(res, 200, await repo.backups());
     if (path === '/api/discarded') return send(res, 200, await discarded(repo.git));
-    if (path === '/api/branches') return send(res, 200, await repo.branches());
+    // Counts that take long come with `?wait=1`, asked for once the list shows (see `localBranches`).
+    if (path === '/api/branches') return send(res, 200, await localBranches(repo, query.get('wait') === '1' ? Infinity : 250));
     if (path === '/api/branches/remote') return send(res, 200, await remoteBranches(repo, query.get('all') === '1'));
     if (path === '/api/branches/commits') return send(res, 200, await branchCommits(repo, query.get('branch') ?? ''));
     if (path === '/api/branches/deleted') return send(res, 200, await deletedBranches(repo));
@@ -486,7 +567,15 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
       res.write(blind ? 'data: blind\n\n' : ': hi\n\n');
       clients.add(res);
-      req.on('close', () => (clients.delete(res), leaveIfUnwatched()));
+      shown = true;
+      aheadEvery = AHEAD_EVERY;
+      if (given !== null && given !== changes) res.write('data: work\n\n');
+      given = null;
+      req.on('close', () => {
+        clients.delete(res);
+        leaveIfUnwatched();
+        if (!clients.size && !gone) aheadSoon();
+      });
       return;
     }
     if (path === '/api/avatars' && req.method === 'POST') {
@@ -510,7 +599,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     if (path === '/api/editing') return send(res, 200, await summary(await editChanges(repo, query.get('whole') === '1')));
     if (path === '/api/locate') return send(res, 200, await repo.locate(query.get('rev') ?? ''));
     const older = /^\/api\/older\/([0-9a-f]{40,64})$/.exec(path);
-    if (older) return send(res, 200, await repo.older(older[1], query.get('pushed') === '1'));
+    if (older) return send(res, 200, await repo.older(older[1], query.get('pushed') === '1', Number(query.get('n') ?? undefined)));
     const merged = /^\/api\/merged\/([0-9a-f]{40,64})$/.exec(path);
     if (merged) return send(res, 200, await repo.merged(merged[1]));
     const diff = DIFF.exec(path);
@@ -644,7 +733,12 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     if (req.headers.host !== origin) return send(res, 403, { error: 'Forbidden' });
     const url = new URL(req.url ?? '/', 'http://x');
     const path = url.pathname;
+    // What it does may change what the state worked out ahead says.
+    if (req.method !== 'GET') changes++;
     if (path === '/' && !isGone()) warmGithub(repo);
+    // What's uncommitted, as looked at before an operation or while it runs, isn't given again after it.
+    const changing = req.method === 'POST';
+    if (changing) workChanged(repo.git);
     try {
       if (path.startsWith('/api/') && path !== '/api/events' && path !== '/api/logs') {
         await profiled(`${req.method} ${path}${url.search}`, (t) => {
@@ -666,6 +760,8 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
       const known = e instanceof GitError;
       log(`${req.method} ${path}${url.search}:`, known ? e.message : e);
       send(res, known ? 409 : 500, { error: e instanceof Error ? e.message : String(e), ...(known && e.code ? { code: e.code } : {}) });
+    } finally {
+      if (changing && !INDEX_ONLY.has(path)) workChanged(repo.git);
     }
   });
 
@@ -682,6 +778,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
           clearTimeout(rescanTimer);
           clearInterval(checking);
           clearTimeout(goneTimer);
+          clearTimeout(aheadTimer);
           clearTimeout(idleTimer);
           stopProgress();
           for (const c of clients) c.end();

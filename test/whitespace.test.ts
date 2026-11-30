@@ -82,6 +82,19 @@ test('whitespace pairs: the same as matching every line by its text without whit
     const eof = r(n + 3);
     assert.deepEqual([...whitespacePairs(types, text, (k) => k === eof)], [...reference(types, text, (k) => k === eof)], JSON.stringify([types, text, eof]));
   }
+  // Reindented runs (each added line the removed one in its place, respaced), some with a line changed, or a missing newline.
+  const respace = (l: string) => l.replace(/ /g, () => [' ', '\t', '  ', ''][r(4)]).replace(/^/, ['', '\t', '    '][r(3)]);
+  for (let round = 0; round < 500; round++) {
+    const n = 1 + r(8);
+    const removed = Array.from({ length: n }, () => word() + word() + word());
+    const added = removed.map(respace);
+    if (r(3) === 0) added[r(n)] += 'z';
+    if (r(4) === 0) added.splice(r(n), 0, word());
+    const types = ' ' + '-'.repeat(n) + '+'.repeat(added.length) + (r(2) ? ' ' : '');
+    const text = ['ctx', ...removed, ...added, 'ctx'];
+    const eof = r(3) ? -1 : types.length - 1 - r(2);
+    assert.deepEqual([...whitespacePairs(types, text, (k) => k === eof)], [...reference(types, text, (k) => k === eof)], JSON.stringify([types, text, eof]));
+  }
 });
 
 test('hiding whitespace shows each pair as one row carrying both changes', () => {

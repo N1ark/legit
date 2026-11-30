@@ -37,7 +37,11 @@ const core: Record<string, GetRoute> = {
       status.error = e instanceof Error ? e.message : String(e);
     }
     const branch = q.get('branch');
-    if (status.login && branch) status.pr = await knownPr(repo, branch);
+    if (status.login && branch) {
+      status.pr = await knownPr(repo, branch);
+      // Older than that (a page loaded again, a window back on this repo): what GitHub last said, to show meanwhile.
+      if (status.pr === undefined && (status.pr = await knownPr(repo, branch, true)) !== undefined) status.prStale = true;
+    }
     return status;
   },
   pr: (repo, q) => prForBranch(repo, q.get('branch') ?? '', q.get('fresh') === '1'),
@@ -83,7 +87,8 @@ export const postRoutes: Record<string, PostRoute> = {
   ...suggestionsPost,
 };
 
-if (MOCK) console.log('legit: GitHub calls go to the mock (LEGIT_GITHUB_MOCK)');
+// On stderr: the app reads the server's first line on stdout as its URL.
+if (MOCK) console.error('legit: GitHub calls go to the mock (LEGIT_GITHUB_MOCK)');
 
 /** The mock answers about the repo's branches as they are now. */
 async function mockTips(repo: Repo) {

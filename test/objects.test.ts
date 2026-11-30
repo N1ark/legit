@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Git, MAX_RUNNING, type RunOpts, run } from '../src/server/git.ts';
-import { setup } from './util.ts';
+import { env, setup } from './util.ts';
 
 const t = setup();
 
@@ -49,4 +49,48 @@ test('a git that times out ends then, its own processes too (a remote helper or 
   const r = await run(t.dir, ['fetch', 'stuck::x'], { allowFail: true, timeout: 500, env: { PATH: `${bin}:${process.env.PATH}` } });
   assert.equal(r.code, -1);
   assert.ok(Date.now() - started < 5000, `took ${Date.now() - started} ms`);
+});
+
+test("reads run git directly, past macOS's /usr/bin/git stub; what may run a hook runs the PATH's git, as a terminal would", async () => {
+  t.commit('one', { f: '1\n' });
+  // Long enough for it to have found the git the stub runs.
+  await run(t.dir, ['rev-parse', 'HEAD']);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal((await run(t.dir, ['rev-parse', 'HEAD'])).out.toString().trim(), t.git('rev-parse', 'HEAD'));
+  // A hook sees the environment it would from a terminal (the stub adds SDKROOT and the like).
+  const seen = join(t.dir, '.git', 'seen');
+  writeFileSync(join(t.dir, '.git', 'hooks', 'pre-commit'), `#!/bin/sh\nenv | grep -E '^(SDKROOT|CPATH|LIBRARY_PATH)=' | sort > '${seen}'\n`, { mode: 0o755 });
+  t.write('f', '2\n');
+  t.git('commit', '-qam', 'from a terminal');
+  const terminal = readFileSync(seen, 'utf8');
+  t.write('f', '3\n');
+  await run(t.dir, ['commit', '-qam', 'from legit'], { env });
+  assert.equal(readFileSync(seen, 'utf8'), terminal);
+});
+
+test('many objects written together go into one pack that git reads; a few are written loose', async () => {
+  t.commit('one', { f: '1\n' });
+  const git = await Git.open(t.dir);
+  const tree = t.git('rev-parse', 'HEAD^{tree}');
+  let parent = t.git('rev-parse', 'HEAD');
+  const inPack = () => t.git('count-objects', '-v').match(/^in-pack: (\d+)/m)?.[1];
+  const big = Buffer.from('y'.repeat(70_000) + '\n');
+  git.packNext();
+  const blobs = [git.writeObject('blob', big), git.writeObject('blob', Buffer.alloc(0))];
+  for (let i = 0; i < 300; i++) {
+    const ident = 'Ann <ann@x.org> 1700000000 +0000';
+    parent = git.writeCommit({ tree, parents: [parent], author: ident, committer: ident, extra: [], message: `c${i}\n` });
+  }
+  await git.flush();
+  assert.equal(t.git('rev-list', '--count', parent), '301');
+  assert.equal(t.git('cat-file', '-s', blobs[0]), String(big.length));
+  assert.equal(t.git('cat-file', '-s', blobs[1]), '0');
+  assert.equal(inPack(), '302');
+  t.git('fsck', '--no-dangling');
+  // A few, asked for the same way, are files of their own.
+  git.packNext();
+  const few = git.writeObject('blob', Buffer.from('few\n'));
+  await git.flush();
+  assert.equal(t.git('cat-file', 'blob', few), 'few');
+  assert.equal(inPack(), '302');
 });

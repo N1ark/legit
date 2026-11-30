@@ -122,7 +122,7 @@ function add(t: Timing, key: string, ms: number, detail: string, network: boolea
 }
 
 /** The subcommand in git's arguments (past `-c name=value`, `-C dir` and other options). */
-function subcommand(args: string[]): string {
+export function subcommand(args: string[]): string {
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '-c' || args[i] === '-C') i++;
     else if (!args[i].startsWith('-')) return args[i];

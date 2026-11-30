@@ -10,6 +10,28 @@ const NATIVE = process.platform === 'darwin' || process.platform === 'win32';
 /** How long folders that appeared are gathered before they're looked at together. */
 const BATCH_MS = 50;
 
+/**
+ * `paths` (`/`-separated) as the folders they're in, a level up at a time, until there are at most
+ * `max`; null if even at the top there are more. Git ignores everything in a folder it ignores (none
+ * of it can be shown again) and says a folder holding a tracked file isn't ignored, so the folders
+ * are all ignored only if the paths were.
+ */
+export function foldPaths(paths: Iterable<string>, max: number): Set<string> | null {
+  let set = new Set(paths);
+  while (set.size > max) {
+    const up = new Set<string>();
+    let moved = false;
+    for (const p of set) {
+      const slash = p.lastIndexOf('/');
+      moved ||= slash > 0;
+      up.add(slash > 0 ? p.slice(0, slash) : p);
+    }
+    if (!moved) return null;
+    set = up;
+  }
+  return set;
+}
+
 export interface TreeWatch {
   stop(): void;
   /** Look through the tree again for folders to watch (what `skip` says may have changed: a .gitignore). */
@@ -37,6 +59,8 @@ export function watchTree(
     failed(e);
   };
   const folders = new Map<string, FSWatcher>();
+  // Declared before `stop`, which `fail` and a native watch (returned early, below) call before reaching its use further down.
+  let timer: NodeJS.Timeout | undefined;
   const stop = () => {
     stopped = true;
     clearTimeout(timer);
@@ -62,7 +86,6 @@ export function watchTree(
 
   // Names that appeared, went or moved, looked at together: a burst of files written is one look at each.
   let renamed = new Set<string>();
-  let timer: NodeJS.Timeout | undefined;
   const settle = async () => {
     timer = undefined;
     const names = [...renamed];

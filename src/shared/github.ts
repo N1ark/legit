@@ -37,4 +37,6 @@ export interface GithubStatus {
   error: string | null;
   /** The pull request of the branch asked about, when the server has it at hand. */
   pr?: PullRequest | null;
+  /** `pr` is what GitHub said a while ago: to show until it answers again. */
+  prStale?: boolean;
 }

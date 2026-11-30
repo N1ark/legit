@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -29,7 +29,8 @@ test("git's progress lines: phase, percentage, and amount and speed or count", (
 });
 
 test('a fetch reports its progress, per remote, then that it finished', async () => {
-  const base = mkdtempSync(join(tmpdir(), 'legit-progress-'));
+  // As git gives it (on macOS the temporary folder is under a symlink, /var -> /private/var), which progress is reported by.
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'legit-progress-')));
   const env = { ...process.env, GIT_AUTHOR_NAME: 'A', GIT_AUTHOR_EMAIL: 'a@x.org', GIT_COMMITTER_NAME: 'A', GIT_COMMITTER_EMAIL: 'a@x.org', GIT_CONFIG_GLOBAL: '/dev/null' };
   const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, env, encoding: 'utf8' });
   const remote = join(base, 'remote');

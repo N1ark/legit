@@ -72,9 +72,15 @@ class Checks {
 
   private queue(shas: string[]) {
     for (const s of shas) if (!this.asking.has(s)) this.queued.add(s);
-    // Rows mount a few at a time as the list renders: gather them into one request.
-    if (this.queued.size) this.timer ??= setTimeout(() => this.flush(), 250);
+    if (!this.queued.size) return;
+    // Rows mount a few at a time as the list renders, or scrolls: gather them into one request, sent once
+    // they stop coming (the list's first rows all come at once) or at most 250ms after the first.
+    if (!this.timer) this.firstQueued = Date.now();
+    clearTimeout(this.timer ?? undefined);
+    this.timer = setTimeout(() => this.flush(), Math.max(0, Math.min(30, this.firstQueued + 250 - Date.now())));
   }
+
+  private firstQueued = 0;
 
   private async flush() {
     this.timer = null;

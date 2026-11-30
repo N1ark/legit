@@ -145,7 +145,7 @@
     const blocked = !!app.repo?.blocked;
     menu.show(e, [
       // The newest commit can be undone (its changes stay staged).
-      sha === app.repo?.head && c.editable && !c.merge && !blocked && {
+      sha === app.head && c.editable && !c.merge && !blocked && {
         label: 'Undo commit (keep changes)',
         icon: ArrowUUpLeftRegular,
         disabled: app.busy,
@@ -193,13 +193,17 @@
     if (performance.now() - scrolledAt > 150) app.prefetch(sha);
   }
 
-  // Older history loads as the list nears its end, and again after each page if it still does.
+  // Older history loads as the list nears its end (a page early), and again after each page if it still does. Scrolled
+  // to its very end (its scroll bar dragged there), each page is as long as what's listed, so a long history comes in a few.
   function loadIfNearEnd(retry = false) {
-    if (list && list.scrollHeight - list.scrollTop - list.clientHeight < 600) app.loadOlder(retry);
+    if (!list) return;
+    const left = list.scrollHeight - list.scrollTop - list.clientHeight;
+    if (left < 3000) app.loadOlder(retry, left < ROW ? Math.max(200, app.commits.length) : undefined);
   }
 
   $effect(() => {
-    void app.commits.length;
+    // And once the state is in: the commits listed before it can't load older history.
+    void [app.commits.length, app.repo];
     if (!app.loadingOlder) tick().then(() => loadIfNearEnd());
   });
 

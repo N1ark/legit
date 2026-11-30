@@ -51,11 +51,21 @@ const TYPES: Record<string, string> = {
   link_uri: 'url',
 };
 
+/** Each capture name's class, worked out once. */
+const captureClasses = new Map<string, string>();
 function classOf(capture: string): string {
-  for (let n = capture; n; n = n.slice(0, Math.max(0, n.lastIndexOf('.')))) {
-    if (n in TYPES) return `t-${TYPES[n]}`;
+  let c = captureClasses.get(capture);
+  if (c === undefined) {
+    c = '';
+    for (let n = capture; n; n = n.slice(0, Math.max(0, n.lastIndexOf('.')))) {
+      if (n in TYPES) {
+        c = `t-${TYPES[n]}`;
+        break;
+      }
+    }
+    captureClasses.set(capture, c);
   }
-  return '';
+  return c;
 }
 
 let ready: Promise<void> | null = null;
@@ -103,15 +113,13 @@ export async function tokenize(name: string, lines: string[]): Promise<Seg[][]> 
   const ids = new Map([['', 0]]);
   const paint = new Uint16Array(text.length);
   try {
-    const caps = query.captures(tree.rootNode).map((c) => ({
-      a: c.node.startIndex,
-      b: c.node.endIndex,
-      pattern: c.patternIndex,
-      c: classOf(c.name),
-    }));
+    // (Those without a class paint nothing.)
+    const caps = query
+      .captures(tree.rootNode)
+      .map((c) => ({ a: c.node.startIndex, b: c.node.endIndex, pattern: c.patternIndex, c: classOf(c.name) }))
+      .filter((c) => c.c);
     caps.sort((x, y) => y.b - y.a - (x.b - x.a) || y.pattern - x.pattern);
     for (const cap of caps) {
-      if (!cap.c) continue;
       let id = ids.get(cap.c);
       if (id === undefined) {
         id = classes.push(cap.c) - 1;

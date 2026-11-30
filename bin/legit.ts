@@ -3,12 +3,16 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { enableCompileCache } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { Git } from '../src/server/git.ts';
 import type { ServeOpts } from '../src/server/server.ts';
+
+// Node keeps what it made of legit's files (stripped of their types, compiled) for next time, in the temp dir:
+// they're loaded after this, as they're needed.
+enableCompileCache();
 
 const here = dirname(fileURLToPath(import.meta.url));
 const { values, positionals } = parseArgs({
@@ -43,6 +47,7 @@ if (!(port >= 0 && port <= 65535)) fail(`--port takes a port number from 0 to 65
 const path = resolve(positionals[0] ?? '.');
 const app = ['/Applications', join(homedir(), 'Applications')].map((d) => join(d, 'Legit.app')).find(existsSync);
 if (app && !values.browser && !values.dev) {
+  const { Git } = await import('../src/server/git.ts');
   const git = await Git.open(path).catch(fail);
   // -n starts a fresh process; the running app (if any) takes over its argument and it exits.
   spawn('open', ['-n', '-a', app, '--args', git.root], { stdio: 'ignore' }).on('exit', (code) => process.exit(code ?? 0));

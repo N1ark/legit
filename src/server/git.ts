@@ -3,14 +3,14 @@
 // Strings holding git object content are "byte strings" (latin1-decoded) so they
 // round-trip exactly; `toUtf8` / `fromUtf8` convert at the UI boundary.
 
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
-import { availableParallelism } from 'node:os';
-import { join, resolve } from 'node:path';
+import { accessSync, constants, existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { availableParallelism, tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { noteGit, notePart } from './profile.ts';
+import { noteGit, notePart, subcommand } from './profile.ts';
 
 export class GitError extends Error {
   /** Lets the UI offer a way out, e.g. 'not-integrated' for a force push it can retry. */
@@ -39,6 +39,10 @@ export interface RunOpts {
   timeout?: number;
   /** Called with stderr as it arrives (for progress). */
   onErr?: (chunk: string) => void;
+  /** Called with stdout as it arrives (it's in `out` all the same). */
+  onOut?: (chunk: Buffer) => void;
+  /** Aborting kills git (or keeps it from starting): it then resolves, with code -1 and what it wrote so far. */
+  signal?: AbortSignal;
 }
 
 /** A failed git's error, saying plainly when another git holds a lock, or the folder it ran in is gone. */
@@ -47,6 +51,69 @@ export function gitFailure(cwd: string, args: string[], err: string, code: numbe
   const lock = /Unable to create '([^']+\.lock)': File exists/.exec(err)?.[1];
   if (lock) return new GitError(`Another git process is running in this repository (it holds ${lock}). Try again once it's done.`, 'locked');
   return new GitError(`git ${args[0]} failed: ${err.trim() || `exit ${code}`}`);
+}
+
+/**
+ * Subcommands that may run the user's hooks (reference-transaction and post-index-change included) or reach the
+ * network: always the `git` a terminal would run.
+ */
+const VIA_PATH = new Set([
+  'add', 'am', 'apply', 'branch', 'checkout', 'checkout-index', 'cherry-pick', 'clone', 'commit', 'fetch', 'gc', 'hook',
+  'ls-remote', 'maintenance', 'merge', 'mv', 'notes', 'pack-refs', 'pull', 'push', 'read-tree', 'rebase', 'remote', 'replace',
+  'reset', 'restore', 'revert', 'rm', 'stash', 'submodule', 'switch', 'symbolic-ref', 'tag', 'update-index', 'update-ref',
+  'worktree',
+]);
+
+/**
+ * The git run for everything else. On macOS the `git` on the PATH is often /usr/bin/git, a stub that asks
+ * xcrun where the developer tools are on every run (8 ms a process, more than most reads take), so the git
+ * it finds is run directly. The stub also gives git's environment compiler settings (SDKROOT, CPATH…),
+ * which only what a hook runs could notice: hence `VIA_PATH`.
+ */
+let direct = 'git';
+let locating = false;
+
+function gitFor(args: string[]): string {
+  if (!locating) {
+    locating = true;
+    locateGit();
+  }
+  return direct === 'git' || VIA_PATH.has(subcommand(args)) ? 'git' : direct;
+}
+
+function locateGit() {
+  if (process.platform !== 'darwin') return;
+  const onPath = (process.env.PATH ?? '')
+    .split(delimiter)
+    .filter(Boolean)
+    .map((d) => join(d, 'git'))
+    .find((f) => {
+      try {
+        accessSync(f, constants.X_OK);
+        return statSync(f).isFile();
+      } catch {
+        return false;
+      }
+    });
+  if (onPath !== '/usr/bin/git') return;
+  execFile(onPath, ['--exec-path'], { timeout: 10_000 }, (e, out) => {
+    try {
+      if (e) return;
+      const git = realpathSync(join(out.trim(), 'git'));
+      accessSync(git, constants.X_OK);
+      direct = git;
+    } catch {
+      // Not there: the stub it is.
+    }
+  });
+}
+
+/** `bin` isn't there anymore (the developer tools updated, say): back to the PATH's. */
+function gitGone(bin: string, e: NodeJS.ErrnoException): boolean {
+  if (bin === 'git' || e.code !== 'ENOENT' || direct !== bin || existsSync(bin)) return false;
+  direct = 'git';
+  locating = false;
+  return true;
 }
 
 /** Git processes at once (one with a `timeout` aside: it may wait on the network or a hook); past it, they queue. */
@@ -78,17 +145,23 @@ export function run(cwd: string, args: string[], opts: RunOpts = {}): Promise<Ru
 
 function spawnGit(cwd: string, args: string[], opts: RunOpts): Promise<RunResult> {
   return new Promise((done, fail) => {
+    const { signal } = opts;
+    if (signal?.aborted) return done({ code: -1, out: Buffer.alloc(0), err: '' });
     // One that may time out gets a process group of its own, so its helpers (a remote helper, a hook), which
     // git leaves running when it's killed and which hold its output open, end with it.
     const group = !!opts.timeout && process.platform !== 'win32';
-    const p = spawn('git', args, {
+    const bin = gitFor(args);
+    const p = spawn(bin, args, {
       cwd,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...opts.env },
       detached: group,
     });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
-    p.stdout.on('data', (d: Buffer) => out.push(d));
+    p.stdout.on('data', (d: Buffer) => {
+      out.push(d);
+      opts.onOut?.(d);
+    });
     p.stderr.on('data', (d: Buffer) => {
       err.push(d);
       opts.onErr?.(d.toString('utf8'));
@@ -103,12 +176,22 @@ function spawnGit(cwd: string, args: string[], opts: RunOpts): Promise<RunResult
       p.kill('SIGTERM');
     };
     const timer = opts.timeout ? setTimeout(kill, opts.timeout) : undefined;
+    signal?.addEventListener('abort', kill, { once: true });
     // Spawning in a folder that's gone fails as if git weren't installed.
-    p.on('error', (e) => fail(existsSync(cwd) ? e : gitFailure(cwd, args, '', 'ENOENT')));
+    let failed = false;
+    p.on('error', (e) => {
+      failed = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', kill);
+      if (gitGone(bin, e)) spawnGit(cwd, args, opts).then(done, fail);
+      else fail(existsSync(cwd) ? e : gitFailure(cwd, args, '', 'ENOENT'));
+    });
     p.on('close', (code) => {
       clearTimeout(timer);
-      const res = { code: code ?? -1, out: Buffer.concat(out), err: Buffer.concat(err).toString('utf8') };
-      if (res.code !== 0 && !opts.allowFail) {
+      signal?.removeEventListener('abort', kill);
+      if (failed) return;
+      const res = { code: signal?.aborted ? -1 : (code ?? -1), out: Buffer.concat(out), err: Buffer.concat(err).toString('utf8') };
+      if (res.code !== 0 && !opts.allowFail && !signal?.aborted) {
         fail(gitFailure(cwd, args, res.err, res.code));
       } else done(res);
     });
@@ -174,6 +257,48 @@ function serializeCommit(c: Omit<RawCommit, 'sha'>): Buffer {
   return Buffer.from(s + '\n' + c.message, 'latin1');
 }
 
+/** How often legit's copy of the index is brought up to date at most, while it's in use (see `Git.status`). */
+const TEND_MS = 5000;
+const statStamp = (st: { ino: number; size: number; mtimeMs: number; ctimeMs: number }) => `${st.ino} ${st.size} ${st.mtimeMs} ${st.ctimeMs}`;
+
+/** Legit's copies of indexes, removed as it exits; those of a legit that couldn't (killed), by the next one. */
+const privateIndexes = new Set<string>();
+const PRIVATE_INDEX = /^legit-(\d+)-[0-9a-f]{12}\.index(?:\.new|\.lock)?$/;
+function privateIndexFile(): string {
+  if (!privateIndexes.size) {
+    process.on('exit', () => {
+      for (const f of privateIndexes) for (const g of [f, `${f}.new`, `${f}.lock`]) rmSync(g, { force: true });
+    });
+    void readdir(tmpdir()).then(
+      (names) => {
+        for (const name of names) {
+          const pid = Number(PRIVATE_INDEX.exec(name)?.[1]);
+          if (pid && pid !== process.pid && !alive(pid)) void rm(join(tmpdir(), name), { force: true }).catch(() => {});
+        }
+      },
+      () => {},
+    );
+  }
+  const file = join(tmpdir(), `legit-${process.pid}-${randomBytes(6).toString('hex')}.index`);
+  privateIndexes.add(file);
+  return file;
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: someone else's.
+    return (e as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+type PackType = 'blob' | 'tree' | 'commit';
+const PACK_TYPES: Record<PackType, number> = { commit: 1, tree: 2, blob: 3 };
+/** Objects written together that go into a pack rather than a file each (see `packNext`). */
+const PACK_MIN = 256;
+
 const HEX = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** Parsed commits kept (a long history scrolled through would otherwise stay in memory); others are read again. */
 const MAX_COMMITS = 10_000;
@@ -192,10 +317,13 @@ export class Git {
   readonly emptyTree: string;
   private commits = new Map<string, RawCommit>();
   private written = new Set<string>();
-  private pending: Promise<void>[] = [];
+  /** Object writes under way, and ones that failed until a `flush()` says so. */
+  private writing = new Set<Promise<void>>();
+  /** Objects held for one pack at the next `flush()` (see `packNext`). */
+  private packing: { sha: string; type: PackType; data: Buffer }[] | null = null;
   /** Refs live in a reftable rather than files: always ask git. */
   private reftable: boolean;
-  private packed: { key: string; refs: Map<string, string> } | null = null;
+  private packed: { key: string; refs: Promise<Map<string, string>> } | null = null;
   private memos = new Map<string, Promise<unknown>>();
   private lists = new Map<string, Promise<unknown>>();
   private reader: ObjectReader;
@@ -238,6 +366,97 @@ export class Git {
   /** Run git and return trimmed utf8 stdout. */
   async text(args: string[], opts?: RunOpts): Promise<string> {
     return (await this.run(args, opts)).out.toString('utf8').trim();
+  }
+
+  private statusIndex: { file: string; stamp: string; copied: boolean; tended: number; tending: boolean } | null = null;
+  private indexTurn: Promise<unknown> = Promise.resolve();
+
+  /**
+   * `git status <args>` (untracked files `normal` or `no`), which never writes the repository's index
+   * (as with GIT_OPTIONAL_LOCKS=0), read from legit's own copy of it instead. The copy is taken
+   * again whenever the index changes, and kept up to date now and then, writing only itself:
+   * files' stat info refreshed and an untracked cache, which the index can't be given without
+   * taking its lock (in the user's way). On a big tree that's several times faster.
+   */
+  async status(args: string[], opts: RunOpts = {}): Promise<RunResult> {
+    const file = await this.privateIndex().catch(() => null);
+    if (file) {
+      const r = await this.run(['-c', 'core.untrackedCache=true', '-c', 'core.splitIndex=false', ...args], {
+        ...opts,
+        allowFail: true,
+        env: { ...opts.env, GIT_INDEX_FILE: file, GIT_OPTIONAL_LOCKS: '0' },
+      });
+      if (r.code === 0) {
+        this.tendIndex();
+        return r;
+      }
+      // Whatever it was, the index itself says.
+      this.statusIndex!.stamp = '';
+    }
+    return this.run(args, { ...opts, env: { ...opts.env, GIT_OPTIONAL_LOCKS: '0' } });
+  }
+
+  /** Turns at changing legit's copy of the index: copying it, tending it. */
+  private indexChange<T>(fn: () => Promise<T>): Promise<T> {
+    const p = this.indexTurn.then(fn);
+    this.indexTurn = p.catch(() => {});
+    return p;
+  }
+
+  /** Legit's copy of the index as it is now; null where there's none to copy (or one couldn't be taken). */
+  private async privateIndex(): Promise<string | null> {
+    if (process.env.GIT_INDEX_FILE) return null;
+    const real = join(this.gitDir, 'index');
+    const s = (this.statusIndex ??= { file: privateIndexFile(), stamp: '', copied: false, tended: 0, tending: false });
+    // Git reads a missing index as an empty one: the copy is checked to be there (the system clears old temp files).
+    const there = () => stat(s.file).then(() => true, () => false);
+    if (s.stamp && s.stamp === statStamp(await stat(real)) && (await there())) return s.file;
+    return this.indexChange(async () => {
+      const st = await stat(real);
+      const stamp = statStamp(st);
+      if (s.stamp === stamp && (await there())) return s.file;
+      s.stamp = '';
+      // A split index keeps most entries in another file, found next to it: a copy elsewhere would lose them.
+      for (const dir of new Set([this.gitDir, this.commonDir])) {
+        if ((await readdir(dir)).some((f) => f.startsWith('sharedindex.'))) return null;
+      }
+      const tmp = `${s.file}.new`;
+      await copyFile(real, tmp);
+      // Changed while copied: the next look copies it again.
+      if (statStamp(await stat(real)) !== stamp) return null;
+      // Git compares files by content rather than stat info when they changed as late as the index was written
+      // (see "racy git"), going by the index file's time: dated a second earlier, the copy compares a few more.
+      await utimes(tmp, st.atime, new Date(st.mtimeMs - 1000));
+      await rename(tmp, s.file);
+      s.stamp = stamp;
+      s.copied = true;
+      return s.file;
+    });
+  }
+
+  /**
+   * Bring legit's copy of the index up to date (once it's freshly copied, or every few seconds), in the
+   * background: a status that may write it, leaving submodules out (whose own indexes it would write).
+   */
+  private tendIndex() {
+    const s = this.statusIndex;
+    if (!s || s.tending || (!s.copied && Date.now() - s.tended < TEND_MS)) return;
+    s.tending = true;
+    setTimeout(() => {
+      void this.indexChange(async () => {
+        // Gone, it would be written as an empty index: copied again instead.
+        if (!s.stamp || !existsSync(s.file)) return void (s.stamp = '');
+        s.copied = false;
+        s.tended = Date.now();
+        await this.run(
+          ['-c', 'core.untrackedCache=true', '-c', 'core.splitIndex=false', 'status', '--porcelain=v2', '-z', '--untracked-files=normal', '--ignore-submodules=all'],
+          { allowFail: true, env: { GIT_INDEX_FILE: s.file, GIT_OPTIONAL_LOCKS: '1' } },
+        );
+      })
+        // The repository gone meanwhile, say: it is looked at again next time.
+        .catch(() => {})
+        .finally(() => (s.tending = false));
+    }, 200).unref();
   }
 
   /** Read many objects at once (through one long-lived `cat-file --batch`). Missing objects are absent from the result. */
@@ -289,14 +508,19 @@ export class Git {
     });
     if (!st) return new Map();
     const key = `${st.ino} ${st.size} ${st.mtimeMs} ${st.ctimeMs}`;
+    // Read once for the refs looked up meanwhile (thousands at once, listing branches), not once each.
     if (this.packed?.key !== key) {
-      const refs = new Map<string, string>();
-      for (const line of (await readFile(file, 'latin1')).split('\n')) {
-        if (!line || line[0] === '#' || line[0] === '^') continue;
-        const sp = line.indexOf(' ');
-        refs.set(line.slice(sp + 1).trimEnd(), line.slice(0, sp));
-      }
-      this.packed = { key, refs };
+      const refs = readFile(file, 'latin1').then((text) => {
+        const refs = new Map<string, string>();
+        for (const line of text.split('\n')) {
+          if (!line || line[0] === '#' || line[0] === '^') continue;
+          const sp = line.indexOf(' ');
+          refs.set(line.slice(sp + 1).trimEnd(), line.slice(0, sp));
+        }
+        return refs;
+      });
+      const packed = (this.packed = { key, refs });
+      refs.catch(() => this.packed === packed && (this.packed = null));
     }
     return this.packed.refs;
   }
@@ -458,31 +682,76 @@ export class Git {
    * Write an object straight into the object store, skipping a git process.
    * The SHA is returned immediately; call `flush()` before git needs to see the object.
    */
-  writeObject(type: 'blob' | 'commit', data: Buffer): string {
-    const full = Buffer.concat([Buffer.from(`${type} ${data.length}\0`), data]);
-    const sha = createHash(this.hashAlgo).update(full).digest('hex');
-    const dir = join(this.objectsDir, sha.slice(0, 2));
-    const file = join(dir, sha.slice(2));
-    if (!this.written.has(sha) && !existsSync(file)) {
+  writeObject(type: PackType, data: Buffer): string {
+    const sha = createHash(this.hashAlgo).update(`${type} ${data.length}\0`).update(data).digest('hex');
+    if (!this.written.has(sha) && !existsSync(this.loosePath(sha))) {
       this.written.add(sha);
-      this.pending.push(
-        (async () => {
-          await mkdir(dir, { recursive: true });
-          const tmp = join(dir, `tmp_obj_legit_${randomBytes(6).toString('hex')}`);
-          await writeFile(tmp, deflateSync(full, { level: 1 }), { mode: 0o444 });
-          await rename(tmp, file);
-        })(),
-      );
+      if (this.packing) this.packing.push({ sha, type, data });
+      else this.track(this.writeLoose(sha, type, data));
     }
     return sha;
   }
 
-  /** Wait for pending object writes. */
+  private loosePath(sha: string) {
+    return join(this.objectsDir, sha.slice(0, 2), sha.slice(2));
+  }
+
+  private async writeLoose(sha: string, type: PackType, data: Buffer) {
+    const file = this.loosePath(sha);
+    await mkdir(dirname(file), { recursive: true });
+    const tmp = join(dirname(file), `tmp_obj_legit_${randomBytes(6).toString('hex')}`);
+    await writeFile(tmp, deflateSync(Buffer.concat([Buffer.from(`${type} ${data.length}\0`), data]), { level: 1 }), { mode: 0o444 });
+    await rename(tmp, file);
+  }
+
+  /**
+   * The objects written until the next `flush()` go into one pack, through `git index-pack` (which
+   * checks each), rather than a file each: for hundreds of them at once (a long history rewritten),
+   * which then also read back faster. Fewer than PACK_MIN are written loose anyway.
+   */
+  packNext() {
+    this.packing ??= [];
+  }
+
+  private async writePack(objects: { type: PackType; data: Buffer }[]) {
+    const head = Buffer.alloc(12);
+    head.write('PACK', 'latin1');
+    head.writeUInt32BE(2, 4);
+    head.writeUInt32BE(objects.length, 8);
+    const parts = [head];
+    for (const { type, data } of objects) {
+      // Type and size: 4 bits of size in the first byte, then 7 per byte, each but the last with its top bit set.
+      let size = data.length;
+      const bytes = [(PACK_TYPES[type] << 4) | (size & 15)];
+      for (size = Math.floor(size / 16); size; size = Math.floor(size / 128)) {
+        bytes[bytes.length - 1] |= 0x80;
+        bytes.push(size & 0x7f);
+      }
+      parts.push(Buffer.from(bytes), deflateSync(data, { level: 1 }));
+    }
+    const pack = Buffer.concat(parts);
+    await this.run(['index-pack', '--stdin'], { input: Buffer.concat([pack, createHash(this.hashAlgo).update(pack).digest()]) });
+  }
+
+  private track(p: Promise<void>) {
+    this.writing.add(p);
+    p.then(() => this.writing.delete(p), () => {});
+  }
+
+  /**
+   * Wait for object writes: every one asked for so far, including those another `flush()` (of a
+   * request running meanwhile) started, so one held for a pack isn't taken to be written already.
+   */
   async flush() {
-    const pending = this.pending.splice(0);
+    const packing = this.packing;
+    this.packing = null;
+    if (packing && packing.length >= PACK_MIN) this.track(this.writePack(packing));
+    else for (const { sha, type, data } of packing ?? []) this.track(this.writeLoose(sha, type, data));
+    const writing = [...this.writing];
     try {
-      await Promise.all(pending);
+      await Promise.all(writing);
     } catch (e) {
+      for (const p of writing) this.writing.delete(p);
       this.written.clear();
       throw e;
     }
@@ -553,7 +822,9 @@ class ObjectReader {
   }
 
   private start() {
-    const p = spawn('git', ['cat-file', '--batch'], { cwd: this.cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+    const args = ['cat-file', '--batch'];
+    const bin = gitFor(args);
+    const p = spawn(bin, args, { cwd: this.cwd, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
     this.proc = p;
     this.chunks = [];
     this.length = 0;
@@ -566,6 +837,12 @@ class ObjectReader {
       if (this.proc !== p) return;
       this.proc = null;
       clearTimeout(this.idle);
+      // It never started, so nothing was read: ask again.
+      if (e && gitGone(bin, e) && this.waiting.length) {
+        const again = this.start();
+        again.stdin!.write(this.waiting.map((w) => w.names.join('\n') + '\n').join(''));
+        return;
+      }
       const err = new GitError(`git cat-file failed: ${this.err.trim() || e?.message || 'it exited'}`);
       for (const w of this.waiting.splice(0)) w.fail(err);
     };
@@ -636,7 +913,7 @@ export class Merger {
   private cwd: string;
   private proc: ReturnType<typeof spawn> | null = null;
   private buf = '';
-  private waiting: { done: (r: PickResult) => void; fail: (e: Error) => void }[] = [];
+  private waiting: { line: string; done: (r: PickResult) => void; fail: (e: Error) => void }[] = [];
   private err = '';
 
   constructor(cwd: string) {
@@ -644,7 +921,9 @@ export class Merger {
   }
 
   private start() {
-    const p = spawn('git', ['merge-tree', '--write-tree', '--stdin', '--name-only', '--no-messages'], { cwd: this.cwd });
+    const args = ['merge-tree', '--write-tree', '--stdin', '--name-only', '--no-messages'];
+    const bin = gitFor(args);
+    const p = spawn(bin, args, { cwd: this.cwd });
     p.stdout!.setEncoding('latin1');
     p.stdout!.on('data', (d: string) => {
       this.buf += d;
@@ -652,12 +931,19 @@ export class Merger {
     });
     p.stderr!.on('data', (d: Buffer) => (this.err += d.toString('utf8')));
     p.stdin!.on('error', () => {});
-    const die = () => {
-      for (const w of this.waiting.splice(0)) w.fail(new GitError(`git merge-tree failed: ${this.err.trim()}`));
+    const die = (e?: Error) => {
+      if (this.proc !== p) return;
       this.proc = null;
+      // It never started, so nothing was merged: ask again.
+      if (e && gitGone(bin, e) && this.waiting.length) {
+        this.start();
+        this.proc!.stdin!.write(this.waiting.map((w) => w.line).join(''));
+        return;
+      }
+      for (const w of this.waiting.splice(0)) w.fail(new GitError(`git merge-tree failed: ${this.err.trim()}`));
     };
     p.on('error', die);
-    p.on('close', die);
+    p.on('close', () => die());
     this.proc = p;
   }
 
@@ -681,8 +967,9 @@ export class Merger {
     if (!this.proc) this.start();
     const start = performance.now();
     return new Promise<PickResult>((done, fail) => {
-      this.waiting.push({ done, fail });
-      this.proc!.stdin!.write(`${base} -- ${onto} ${pick}\n`);
+      const line = `${base} -- ${onto} ${pick}\n`;
+      this.waiting.push({ line, done, fail });
+      this.proc!.stdin!.write(line);
     }).finally(() => notePart('git merge-tree --stdin', performance.now() - start));
   }
 

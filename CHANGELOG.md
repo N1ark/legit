@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.30.0 — 2026-11-29
+
+A performance pass, measured on big repositories (rust: 309k commits, 64k files; opam-repository: 70k commits).
+Nothing new to learn: the same app, sooner.
+
+- Opening a repository shows its commits, and the newest one's diff, without waiting for `git status`: on opam-repository the list shows in about 0.1 s instead of 0.6, on rust 0.05 s instead of 0.3. The header and *Uncommitted changes* come in a moment later.
+- The app launches to a diff about a third sooner (rust: 0.54 s instead of 0.77), and coming back to a repository shown before finds its state already worked out (instantly, instead of 0.1–0.6 s): the server works it out as it starts, and again once its window has moved on. `legit --browser` starts sooner too (Node keeps its compiled code between runs, and the app's server carries V8's code cache).
+- The branch's state (what's uncommitted, after every operation and outside change) comes back 3 to 8 times sooner in big working trees (rust: about 0.1 s instead of 0.55), read from legit's own copy of the index, which keeps git's untracked cache. The repository's own index is still never written or locked.
+- Every git that only reads starts 8 ms sooner on macOS, skipping the `/usr/bin/git` stub (git that may run a hook still goes through it, as from a terminal).
+- A saved file shows up in *Uncommitted changes* about 0.3 s sooner; focusing the window, or staging a line, no longer looks at every file again when nothing changed (on rust 15 ms instead of 210); a build writing into an ignored folder (`target/`) no longer reloads anything; listing after a save takes a third less.
+- Discarding thousands of files takes half as long (5,000: 2.8 s instead of 5.4), with every safeguard as before.
+- Commits changing thousands of files show their file list 3 to 8 times sooner: 26,000 files in 0.7 s instead of 2.7, 12,600 in 0.4 s instead of 3.3, 27,000 renames in 0.5 s instead of 2.4. Generated files are found in 0.2 s instead of 3 in wide trees, patches are made by several gits at once, files moved unchanged need no git at all, and rows are counted up to 2.7 times faster.
+- *Uncommitted changes* with 100,000 untracked files lists 0.4 s sooner.
+- Holding <kbd>PageDown</kbd> through history never stops at *Loading…*; dragging the list's scroll bar to the bottom of a long history loads it in a few requests instead of hundreds (25,700 commits: 0.5 s instead of 6.5); going to a commit far down (<kbd>⌘K</kbd> `HEAD~20000`) loads down to it at once (0.3 s instead of 2.7).
+- Avatars already known show at once, instead of after GitHub has been asked about every new email (2,000 authors, 100 of them new: the first in 18 ms instead of 13 s); new ones are looked up 4 at a time, each once.
+- Copying 200 commits to a branch takes 0.9 s instead of up to 3.7; splitting, removing changes and editing lines build their tree in memory; hundreds of new commits are written as one pack; reordering and editing deep in a long branch are a third faster; a reworded commit's diff, and a squash's, are there at once (100 commits squashed: 45 ms instead of 300); safety refs are no longer listed in full before each operation when none can be due for pruning yet; putting uncommitted changes aside reads the files once.
+- Rebase on main (or upstream) fetches only that branch's remote first, so a slow or unreachable other remote no longer holds it up for two minutes and then fails it.
+- A fetch that brings nothing new (most of the five-minute and on-focus ones) no longer loads the whole state again; one that does no longer works it out twice.
+- After reloading the page, the header shows the branch's pull request at once (as last known) while GitHub is asked again; the commit list's CI marks are asked for as soon as its rows are in, and emoji names wait behind everything else asked of GitHub.
+- With `NODE_USE_SYSTEM_CA=1` set, reading the system's certificates (about 4 s) no longer freezes the server: it happens on a thread of its own, and only GitHub requests wait for it.
+- Fixed: closing the server on macOS threw, leaving its other watches running.
+- With `LEGIT_GITHUB_MOCK=1`, the desktop app no longer hangs as it starts (the mock's notice went where the app reads its server's address).
+- Fixed: an operation could, rarely, be refused by its own check that the new commits were written, when another request was writing objects at the same moment.
+
 ## 0.29.3 — 2026-11-29
 
 - Settings ▸ Logs says what was slow, so a slowdown that can't be made to happen again leaves a trace: a request that took over a second of its own (not the network's) time, with the git it ran by subcommand (the slowest in full), its wait for a turn to run git, GitHub's calls, and the server stalling meanwhile; one still running after 30 s; git outside any request taking over 2 s; the server not getting to run, saying whether it was busy with its own work (and garbage collection) or held back by the system (the Mac asleep, App Nap, a busy CPU), with its memory; files changing so often that uncommitted changes are looked at only every 2 s; and, from the page, requests answered after 1.5 s (with how much of that was the server's) and the page freezing (with what had just come in).
