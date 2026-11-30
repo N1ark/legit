@@ -187,3 +187,56 @@ test('after an edit, a drop or an edit below where the branch left main, the cou
   await check(async () => repo.drop({ shas: [await shaOf('t3')] }), 'one in the middle dropped');
   await check(() => edit('c1', 'a', 'w'), "a commit main has edited");
 });
+
+test('a merge done in-process, with nothing changed on both sides, makes the very tree git merge-tree does; else it is left to git', async () => {
+  const { mergeTrees } = await import('../src/server/trees.ts');
+  const { chmodSync } = await import('node:fs');
+  let seed = 7;
+  const rand = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+  const files = ['a', 'b', 'd/x', 'd/y', 'd/e/z', 'f/w', 'g/h/i/j'];
+  const tree = (state: Map<string, string>) => {
+    rmSync(t.dir + '/w', { recursive: true, force: true });
+    for (const [p, c] of state) {
+      mkdirSync(join(t.dir, 'w', p, '..'), { recursive: true });
+      t.write(`w/${p}`, c.replace(/!$/, ''));
+      if (c.endsWith('!')) chmodSync(join(t.dir, 'w', p), 0o755);
+    }
+    t.git('add', '-A', 'w');
+    return t.git('write-tree', '--prefix=w/');
+  };
+  const change = (from: Map<string, string>, tag: string, avoid: Set<string>) => {
+    const to = new Map(from);
+    const touched = new Set<string>();
+    for (let n = 1 + rand(3); n > 0; n--) {
+      const p = [...files, `new${rand(3)}`, `d/new${rand(2)}`, `n${rand(2)}/q`][rand(files.length + 3)];
+      if (avoid.has(p) && rand(4)) continue;
+      touched.add(p);
+      const op = rand(4);
+      if (op === 0) to.delete(p);
+      else if (op === 1 && to.has(p)) to.set(p, to.get(p)!.endsWith('!') ? to.get(p)!.slice(0, -1) : `${to.get(p)}!`);
+      else to.set(p, `${p} ${tag} ${rand(1000)}\n`);
+    }
+    if (rand(6) === 0) for (const p of [...to.keys()].filter((k) => k.startsWith('d/'))) (to.delete(p), touched.add(p));
+    return [to, touched] as const;
+  };
+  t.commit('one', { k: '1\n' });
+  const git = await Git.open(t.dir);
+  let done = 0;
+  let left = 0;
+  for (let round = 0; round < 60; round++) {
+    const base = new Map(files.map((p) => [p, `${p} base\n`] as [string, string]));
+    const [ours, oursTouched] = change(base, 'ours', new Set());
+    const [theirs] = change(base, 'theirs', oursTouched);
+    const [b, o, p] = [tree(base), tree(ours), tree(theirs)];
+    const mine = await mergeTrees(git, b, o, p, new Map());
+    await git.flush();
+    const r = spawnSync('git', ['merge-tree', '--write-tree', '--merge-base', b, o, p], { cwd: t.dir, env });
+    const theirsSays = r.status === 0 ? r.stdout.toString().split('\n')[0] : null;
+    if (mine === null) left++;
+    else {
+      done++;
+      assert.equal(mine, theirsSays, `round ${round}`);
+    }
+  }
+  assert.ok(done > 10 && left > 5, `${done} merged here, ${left} left to git`);
+});

@@ -507,7 +507,7 @@ async function rebase(repo: Repo, head: string, target: string, t: Target, here:
 async function replayOnto(repo: Repo, commits: RawCommit[], target: string) {
   const git = repo.git;
   const committer = await git.committerIdent();
-  const merger = git.merger();
+  const merger = git.merger(true);
   let parent = target;
   let parentTree = await git.treeOf(target);
   const out: string[] = [];

@@ -68,7 +68,7 @@ async function picks(git: Git, shas: unknown, onto: string, where: string): Prom
 async function replay(repo: Repo, commits: RawCommit[], onto: string) {
   const git = repo.git;
   const committer = await repo.committer();
-  const merger = git.merger();
+  const merger = git.merger(true);
   let parent = onto;
   let parentTree = await git.treeOf(onto);
   const out: string[] = [];

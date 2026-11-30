@@ -5,9 +5,10 @@
 // git's differ (a path git refuses, a file replacing a folder, a tree it would rewrite in its own
 // way) isn't done here: the caller then uses an index after all.
 
+import { createHash } from 'node:crypto';
 import type { Git } from './git.ts';
 
-interface Entry {
+export interface Entry {
   mode: string;
   /** A byte string, as paths are. */
   name: string;
@@ -146,4 +147,58 @@ export async function treeWithRecords(git: Git, base: string, records: string[])
   };
   const tree = await build(base, root);
   return tree === null ? null : tree || git.emptyTree;
+}
+
+/**
+ * The change `base -> pick` made on top of `onto`, all three trees, as `git merge-tree` would make it,
+ * when nothing (no file, link or submodule) is changed on both sides: each entry is the one of the side
+ * that changed it, folders changed on both sides merged the same way. Null when anything is changed on
+ * both sides, a folder ends up empty, or a tree isn't as git writes one: git's merge then decides
+ * (contents merged, renames followed, a file against a folder), as it would anyway. Trees written are
+ * kept in `made` (by SHA) until git can read them (`flush()`).
+ */
+export async function mergeTrees(git: Git, base: string, onto: string, pick: string, made: Map<string, Entry[]>): Promise<string | null> {
+  const hashBytes = git.emptyTree.length / 2;
+  // Written only once the whole merge is done here: one left to git leaves nothing behind.
+  const merged = new Map<string, Entry[]>();
+  const read = async (sha: string): Promise<Entry[] | null> => {
+    if (sha === git.emptyTree) return [];
+    const kept = merged.get(sha) ?? made.get(sha);
+    if (kept) return kept;
+    const o = (await git.readObjects([sha])).get(sha);
+    return o?.type === 'tree' ? parseTree(o.data, hashBytes) : null;
+  };
+  const same = (x: Entry | undefined, y: Entry | undefined) => (!x && !y) || (!!x && !!y && x.mode === y.mode && x.sha === y.sha);
+  const merge = async (b: string, o: string, p: string): Promise<string | null> => {
+    if (o === b || o === p) return p;
+    if (p === b) return o;
+    const [eb, eo, ep] = await Promise.all([read(b), read(o), read(p)]);
+    if (!eb || !eo || !ep) return null;
+    const [mb, mo, mp] = [eb, eo, ep].map((es) => new Map(es.map((e) => [e.name, e])));
+    const out: Entry[] = [];
+    for (const name of new Set([...mb.keys(), ...mo.keys(), ...mp.keys()])) {
+      const [x, y, z] = [mb.get(name), mo.get(name), mp.get(name)];
+      let e = same(y, x) ? z : same(z, x) || same(y, z) ? y : undefined;
+      if (!e && !(same(y, x) || same(z, x) || same(y, z))) {
+        // Changed on both sides: only folders (on both, and before if there was one) are merged here.
+        if (y?.mode !== TREE || z?.mode !== TREE || (x && x.mode !== TREE)) return null;
+        const sha = await merge(x?.sha ?? git.emptyTree, y.sha, z.sha);
+        if (!sha || sha === git.emptyTree) return null;
+        e = { mode: TREE, name, sha };
+      }
+      if (e) out.push(e);
+    }
+    out.sort(byKey);
+    const data = serializeTree(out);
+    const sha = createHash(hashBytes === 32 ? 'sha256' : 'sha1').update(`tree ${data.length}\0`).update(data).digest('hex');
+    merged.set(sha, out);
+    return sha;
+  };
+  const tree = await merge(base, onto, pick);
+  if (!tree) return null;
+  for (const [sha, entries] of merged) {
+    git.writeObject('tree', serializeTree(entries));
+    made.set(sha, entries);
+  }
+  return tree;
 }

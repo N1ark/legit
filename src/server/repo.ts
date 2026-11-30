@@ -602,7 +602,7 @@ export class Repo {
       return parseDiff(out.toString('latin1'), key);
     }
     let tree = list[0].tree;
-    const merger = this.git.merger();
+    const merger = this.git.merger(true);
     try {
       for (const c of list.slice(1)) {
         const r = await merger.pick(await this.git.treeOf(c.parents[0] ?? null), tree, c.tree);
@@ -617,6 +617,8 @@ export class Repo {
     } finally {
       merger.close();
     }
+    // git reads the trees merged here.
+    await this.git.flush();
     const out = await diffTree(this.git, [list[0].parents[0] ?? this.git.emptyTree, tree]);
     return parseDiff(out.toString('latin1'), key);
   }
@@ -706,7 +708,7 @@ export class Repo {
     let parentTree = await this.git.treeOf(base);
     const out: string[] = [];
     const same: [string, string][] = [];
-    const merger = this.git.merger();
+    const merger = this.git.merger(true);
     // Many commits are written as one pack.
     this.git.packNext();
     try {
@@ -759,18 +761,27 @@ export class Repo {
     return out.reverse();
   }
 
-  /** Have git itself re-read the new commits and check they are what we meant to write. */
+  /**
+   * Have git itself re-read the new commits (through its cat-file, already running, not what legit keeps of
+   * them) and check they are what we meant to write: each with its tree, on the one before (`base` the first),
+   * `tip` the last.
+   */
   async verify(base: string | null, tip: string, oldestFirst: string[]) {
-    const args = ['rev-list', '--first-parent', '--no-commit-header', '--format=%H %T %P', tip];
-    if (base) args.push('--not', base);
-    const listed = (await this.git.text(args, { fresh: true })).split('\n').reverse();
-    let parent = base ?? '';
+    const [read, meant] = await Promise.all([this.git.readObjects(oldestFirst), this.git.loadCommits(oldestFirst)]);
+    let parent = base;
     const ok =
-      listed.length === oldestFirst.length &&
-      (await this.git.loadCommits(oldestFirst)).every((c, i) => {
-        const ok = listed[i]?.trimEnd() === `${c.sha} ${c.tree} ${parent}`.trimEnd();
+      oldestFirst.length > 0 &&
+      oldestFirst.at(-1) === tip &&
+      meant.every((c, i) => {
+        const o = read.get(oldestFirst[i]);
+        if (o?.type !== 'commit' || c.sha !== oldestFirst[i]) return false;
+        const text = o.data.toString('latin1');
+        const header = text.slice(0, (text.indexOf('\n\n') + 1 || text.length + 1) - 1).split('\n');
+        const trees = header.filter((l) => l.startsWith('tree ')).map((l) => l.slice(5));
+        const parents = header.filter((l) => l.startsWith('parent ')).map((l) => l.slice(7));
+        const good = trees.length === 1 && trees[0] === c.tree && parents.join(' ') === (parent ?? '');
         parent = c.sha;
-        return ok;
+        return good;
       });
     if (!ok) throw new GitError('Safety check failed: the rewritten commits did not read back correctly. Nothing was changed.');
   }

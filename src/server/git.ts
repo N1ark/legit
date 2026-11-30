@@ -13,6 +13,7 @@ import { deflateSync } from 'node:zlib';
 import { noteGit, notePart, subcommand } from './profile.ts';
 import { type IndexEntry, IndexReader, lsFiles } from './indexfile.ts';
 import { type Input, ReadCache, readInputs } from './readcache.ts';
+import { type Entry as TreeEntry, mergeTrees } from './trees.ts';
 
 export class GitError extends Error {
   /** Lets the UI offer a way out, e.g. 'not-integrated' for a force push it can retry. */
@@ -1064,9 +1065,12 @@ export class Git {
     return process.env.GIT_INDEX_FILE ? Promise.resolve(null) : this.index.entries();
   }
 
-  /** Start a tree merger; call `close()` when done. */
-  merger(): Merger {
-    return new Merger(this.root);
+  /**
+   * Start a tree merger; call `close()` when done. `inMemory`: merges with nothing changed on both sides
+   * are done here, their trees written as objects are (see `writeObject`), so `flush()` before git reads them.
+   */
+  merger(inMemory = false): Merger {
+    return new Merger(this.root, inMemory ? this : null);
   }
 }
 
@@ -1207,13 +1211,17 @@ export type PickResult = { tree: string } | { conflicts: string[] };
  */
 export class Merger {
   private cwd: string;
+  private git: Git | null;
+  /** Trees merged here (see `mergeTrees`), by SHA, which git can't read until they're flushed. */
+  private made = new Map<string, TreeEntry[]>();
   private proc: ReturnType<typeof spawn> | null = null;
   private buf = '';
   private waiting: { line: string; done: (r: PickResult) => void; fail: (e: Error) => void }[] = [];
   private err = '';
 
-  constructor(cwd: string) {
+  constructor(cwd: string, git: Git | null = null) {
     this.cwd = cwd;
+    this.git = git;
   }
 
   private start() {
@@ -1256,10 +1264,19 @@ export class Merger {
     }
   }
 
-  /** Apply the change `base -> pick` on top of `onto`. */
-  pick(base: string, onto: string, pick: string): Promise<PickResult> {
-    if (base === onto || onto === pick) return Promise.resolve({ tree: pick });
-    if (base === pick) return Promise.resolve({ tree: onto });
+  /**
+   * Apply the change `base -> pick` on top of `onto`. When nothing is changed on both sides (a line edited
+   * in one commit, those after it touching other files), it's done here, with no git to start (see `mergeTrees`).
+   */
+  async pick(base: string, onto: string, pick: string): Promise<PickResult> {
+    if (base === onto || onto === pick) return { tree: pick };
+    if (base === pick) return { tree: onto };
+    if (this.git) {
+      const tree = await mergeTrees(this.git, base, onto, pick, this.made);
+      if (tree) return { tree };
+      // git's merge reads what was merged here.
+      if (this.made.size) await this.git.flush();
+    }
     if (!this.proc) this.start();
     const start = performance.now();
     return new Promise<PickResult>((done, fail) => {
