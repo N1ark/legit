@@ -510,10 +510,54 @@ export class Git {
       .finally(() => (this.stamp = null)));
   }
 
+  /** First-parent lists given lately, by their first commit: `n` asked for (fewer means it reached the root), and the history stamp. */
+  private lastLists = new Map<string, { list: string[]; n: number; stamp: string }>();
+
   /** `rev-list --first-parent --max-count=<n> <sha>`, newest first. */
   firstParent(sha: string, n: number): Promise<string[]> {
-    const list = async () => (await this.text(['rev-list', '--first-parent', `--max-count=${n}`, sha])).split('\n').filter(Boolean);
+    const list = async () => {
+      const known = await this.knownFirstParent(sha, n).catch(() => null);
+      const out = known ?? (await this.text(['rev-list', '--first-parent', `--max-count=${n}`, sha])).split('\n').filter(Boolean);
+      if (HEX.test(sha)) {
+        this.lastLists.delete(sha);
+        this.lastLists.set(sha, { list: out, n, stamp: await this.historyStamp() });
+        if (this.lastLists.size > 20) this.lastLists.delete(this.lastLists.keys().next().value!);
+      }
+      return out;
+    };
     return HEX.test(sha) ? this.memo(`first-parent ${sha} ${n}`, list, true) : list();
+  }
+
+  /**
+   * The list from commits written here (whose parents are known exactly) down to one whose list was
+   * given lately, without asking git: what a rewrite's new tip needs. Null when that's not how it goes,
+   * or when git sees parents otherwise than the commits say (replace refs, grafts).
+   */
+  private async knownFirstParent(sha: string, n: number): Promise<string[] | null> {
+    if (!this.written.has(sha)) return null;
+    const stamp = await this.historyStamp();
+    if (existsSync(join(this.commonDir, 'info', 'grafts'))) return null;
+    if (existsSync(join(this.commonDir, 'refs', 'replace')) || [...(await this.packedRefs()).keys()].some((r) => r.startsWith('refs/replace/'))) return null;
+    const walk: string[] = [];
+    let at: string | undefined = sha;
+    while (at && walk.length < n) {
+      const c: RawCommit | undefined = this.written.has(at) ? this.commits.get(at) : undefined;
+      if (c) {
+        walk.push(at);
+        at = c.parents[0];
+        continue;
+      }
+      // The first commit not written here: the rest of the list is that of a list given lately, from it on.
+      for (const seen of [...this.lastLists.values()].reverse()) {
+        const i = seen.stamp === stamp ? seen.list.indexOf(at) : -1;
+        if (i < 0) continue;
+        const rest = seen.list.slice(i);
+        // Complete when that list reached the root, or goes on far enough.
+        if (seen.list.length < seen.n || rest.length >= n - walk.length) return walk.concat(rest).slice(0, n);
+      }
+      return null;
+    }
+    return walk;
   }
 
   /** packed-refs (refname → SHA), read again only when the file changes. */
@@ -780,9 +824,18 @@ export class Git {
     return sha;
   }
 
-  /** Committer ident for new commits, honouring git config and GIT_COMMITTER_* env. */
+  /**
+   * Committer ident for new commits, honouring git config and GIT_COMMITTER_* env. Who it is is kept
+   * while the config doesn't change; when is now, as git would say (unless GIT_COMMITTER_DATE says).
+   */
   async committerIdent(): Promise<string> {
-    return fromUtf8(await this.text(['var', 'GIT_COMMITTER_IDENT']));
+    const args = ['var', 'GIT_COMMITTER_IDENT'];
+    if (process.env.GIT_COMMITTER_DATE) return fromUtf8(await this.text(args));
+    const r = await this.reads.read(args, ['config'], () => run(this.root, args));
+    const who = fromUtf8(r.out.toString('utf8').trim()).replace(/ \d+ [+-]\d{4}$/, '');
+    const offset = -new Date().getTimezoneOffset();
+    const tz = `${offset < 0 ? '-' : '+'}${String(Math.floor(Math.abs(offset) / 60)).padStart(2, '0')}${String(Math.abs(offset) % 60).padStart(2, '0')}`;
+    return `${who} ${Math.floor(Date.now() / 1000)} ${tz}`;
   }
 
   /** Start a tree merger; call `close()` when done. */

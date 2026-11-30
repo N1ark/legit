@@ -6,7 +6,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { Git } from '../src/server/git.ts';
+import { Git, toUtf8 } from '../src/server/git.ts';
 import { profiled } from '../src/server/profile.ts';
 import { readInputs } from '../src/server/readcache.ts';
 import { env, setup } from './util.ts';
@@ -93,6 +93,19 @@ test('worktrees and the index changed from outside show at once', async () => {
   mkdirSync(join(t.dir, 'd'));
 });
 
+test("the committer is who git says, at the time it's asked", async () => {
+  t.commit('one', { a: '1\n' });
+  const git = await Git.open(t.dir);
+  const ident = () => execFileSync('git', ['var', 'GIT_COMMITTER_IDENT'], { cwd: t.dir }).toString().trim();
+  const name = (s: string) => s.replace(/ \d+ [+-]\d{4}$/, '');
+  assert.equal(name(toUtf8(await git.committerIdent())), name(ident()));
+  t.git('config', 'user.name', 'Someone Élse');
+  const mine = toUtf8(await git.committerIdent());
+  assert.equal(name(mine), name(ident()));
+  assert.ok(Math.abs(Number(mine.split(' ').at(-2)) - Date.now() / 1000) < 5);
+  assert.equal(mine.split(' ').at(-1), ident().split(' ').at(-1));
+});
+
 test('only reads are kept, and only those that read config, refs or the index', () => {
   assert.deepEqual(readInputs(['config', '--get', 'core.bare']), ['config']);
   assert.deepEqual(readInputs(['config', '-z', '--get-regexp', '^remote\\.']), ['config']);
@@ -116,6 +129,24 @@ test('only reads are kept, and only those that read config, refs or the index', 
   assert.equal(readInputs(['worktree', 'add', 'x']), null);
 });
 
+test('a rewritten tip\'s first-parent history, worked out from the commits written, is what git says', async () => {
+  for (let k = 0; k < 5; k++) t.commit(`c${k}`, { a: `${k}\n` });
+  const git = await Git.open(t.dir);
+  const head = t.git('rev-parse', 'HEAD');
+  const before = await git.firstParent(head, 1000);
+  // Rewrite the newest two, as an edit does.
+  const c3 = await git.commit(t.git('rev-parse', 'HEAD~1'));
+  const c4 = await git.commit(head);
+  const n3 = git.writeCommit({ ...c3, message: 'c3 again\n' });
+  const n4 = git.writeCommit({ ...c4, parents: [n3], message: 'c4 again\n' });
+  await git.flush();
+  for (const n of [1000, 3, 2, 1]) {
+    const rev = execFileSync('git', ['rev-list', '--first-parent', `--max-count=${n}`, n4], { cwd: t.dir }).toString().trim().split('\n');
+    assert.deepEqual(await git.firstParent(n4, n), rev, `--max-count=${n}`);
+  }
+  assert.equal(before.length, 5);
+});
+
 test('asked again with nothing changed, no git runs', async () => {
   t.commit('one', { a: '1\n' });
   t.git('branch', 'topic');
@@ -128,7 +159,7 @@ test('asked again with nothing changed, no git runs', async () => {
     });
     return n;
   };
-  const ask = () => Promise.all([git.run(REFS), git.run(CONFIG, { allowFail: true }), git.run(['worktree', 'list', '--porcelain'])]);
+  const ask = () => Promise.all([git.run(REFS), git.run(CONFIG, { allowFail: true }), git.run(['worktree', 'list', '--porcelain']), git.committerIdent()]);
   await ask();
   // Times kept in whole seconds (some filesystems) are trusted only once they're two seconds old.
   await new Promise((r) => setTimeout(r, 2100));
