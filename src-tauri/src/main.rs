@@ -94,6 +94,10 @@ const REPLACE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The one window's label (capabilities/default.json grants it the app's commands).
 const WINDOW: &str = "repo";
 
+/// The window's page zoom, as `f64` bits; WebKit keeps it across the window's navigations.
+static ZOOM: AtomicU64 = AtomicU64::new(0x3FF0_0000_0000_0000);
+const ZOOM_STEPS: [f64; 9] = [0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0];
+
 /// How long a server gets to finish an in-flight operation before it's killed.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
@@ -133,6 +137,9 @@ fn main() {
             "undo" => eval_focused(app, "window.__legit?.undo()"),
             "redo" => eval_focused(app, "window.__legit?.redo()"),
             "reload" => eval_focused(app, "location.reload()"),
+            "zoom-in" => zoom(app, 1),
+            "zoom-out" => zoom(app, -1),
+            "zoom-reset" => zoom(app, 0),
             "branch" => eval_focused(app, "window.__legit?.branch()"),
             "merge" => eval_focused(app, "window.__legit?.branch('merge')"),
             "rebase" => eval_focused(app, "window.__legit?.branch('rebase')"),
@@ -746,6 +753,21 @@ fn stop(mut children: Vec<Child>) {
     }
 }
 
+/// Steps the window's zoom up (`1`), down (`-1`) or back to 100% (`0`).
+fn zoom(app: &AppHandle, step: i32) {
+    let now = f64::from_bits(ZOOM.load(Ordering::Relaxed));
+    let i = ZOOM_STEPS.iter().position(|z| (z - now).abs() < 1e-6).unwrap_or(4) as i32;
+    let next = match step {
+        0 => 1.0,
+        _ => ZOOM_STEPS[(i + step).clamp(0, ZOOM_STEPS.len() as i32 - 1) as usize],
+    };
+    if let Some(w) = app.get_webview_window(WINDOW) {
+        if w.set_zoom(next).is_ok() {
+            ZOOM.store(next.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
 fn eval_focused(app: &AppHandle, js: &str) {
     if let Some(w) = app.webview_windows().values().find(|w| w.is_focused().unwrap_or(false)) {
         let _ = w.eval(js);
@@ -817,6 +839,10 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         &[
             &MenuItem::with_id(app, "reload", "Reload", true, Some("CmdOrCtrl+R"))?,
+            &sep()?,
+            &MenuItem::with_id(app, "zoom-reset", "Actual Size", true, Some("CmdOrCtrl+0"))?,
+            &MenuItem::with_id(app, "zoom-in", "Zoom In", true, Some("CmdOrCtrl+="))?,
+            &MenuItem::with_id(app, "zoom-out", "Zoom Out", true, Some("CmdOrCtrl+-"))?,
             &sep()?,
             &PredefinedMenuItem::fullscreen(app, None)?,
         ],

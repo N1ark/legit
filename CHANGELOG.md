@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- ⌘+, ⌘− and ⌘0 zoom the window in, out and back to actual size (View menu).
+
 ## 0.31.2 — 2026-11-30
 
 Still for a machine kept busy by a build, from logs of one: fewer gits, and none waiting on another.
