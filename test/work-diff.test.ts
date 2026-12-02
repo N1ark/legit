@@ -79,19 +79,41 @@ test("listing uncommitted changes takes the index's lock only to refresh files t
   const refreshes: string[][] = [];
   const run = repo.run.bind(repo);
   repo.run = (args: string[], opts?: RunOpts) => {
-    if (args[0] === 'update-index') refreshes.push(args);
+    if (args[0] === 'update-index' || args.includes('--refresh')) refreshes.push(args);
     return run(args, opts);
   };
   await sleep(1100);
   const paths = async () => (await workDiff(repo, '')).diff.files.map((f) => [f.path, f.stage]);
   assert.deepEqual(await paths(), [['a', 'none']]);
   assert.equal(refreshes.length, 0);
-  // Same content, new stat: not a change, and refreshed once.
+  // Same content, new stat: not a change, and refreshed once, it alone.
   utimesSync(`${t.dir}/b`, new Date(), new Date(Date.now() + 5000));
   assert.deepEqual(await paths(), [['a', 'none']]);
-  assert.equal(refreshes.length, 1);
+  assert.deepEqual(refreshes, [['--literal-pathspecs', 'add', '--refresh', '--', 'b']]);
   assert.deepEqual(await paths(), [['a', 'none']]);
   assert.equal(refreshes.length, 1);
+});
+
+test("a touched file a refresh doesn't settle isn't refreshed again on every look, only once it's touched again", async () => {
+  const { write, commit } = t;
+  commit('base', { a: 'a\n', b: 'b\n' });
+  write('a', 'A\n');
+  const repo = await Git.open(t.dir);
+  const refreshes: string[][] = [];
+  const run = repo.run.bind(repo);
+  // Each refresh writes the index (which wakes the watcher, and so another look) but leaves the file as it was.
+  repo.run = (args: string[], opts?: RunOpts) => {
+    if (args[0] === 'update-index' || args.includes('--refresh')) return (refreshes.push(args), Promise.resolve({ code: 0, out: Buffer.alloc(0), err: '' }));
+    return run(args, opts);
+  };
+  await sleep(1100);
+  const paths = async () => (await workDiff(repo, '')).diff.files.map((f) => [f.path, f.stage]);
+  utimesSync(`${t.dir}/b`, new Date(), new Date(Date.now() - 5000));
+  for (let k = 0; k < 3; k++) assert.deepEqual(await paths(), [['a', 'none']]);
+  assert.equal(refreshes.length, 1);
+  utimesSync(`${t.dir}/b`, new Date(), new Date(Date.now() - 4000));
+  assert.deepEqual(await paths(), [['a', 'none']]);
+  assert.equal(refreshes.length, 2);
 });
 
 test('listing uncommitted changes looks at only the staged files a second time, and says the same of them as a look at every file', async () => {

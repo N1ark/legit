@@ -168,16 +168,22 @@ async function save(
   const head = await repo.head();
   if (!head) throw new GitError('This branch has no commits yet.');
   const base = await git.treeOf(head);
-  const committer = await git.committerIdent();
+  // The trees at once, each in an index of its own: three gits each, which on a big tree (or a busy machine) take long apiece.
+  const [committer, afterTree, beforeTree, indexBefore, indexAfter] = await Promise.all([
+    git.committerIdent(),
+    treeWith(git, base, after),
+    treeWith(git, base, before),
+    index && treeWith(git, base, index.before),
+    index && treeWith(git, base, index.after),
+  ]);
   const commit = (tree: string, parents: string[], message: string) =>
     git.writeCommit({ tree, parents, author: committer, committer, extra: [], message });
-  const left = commit(await treeWith(git, base, after), [head], `legit: after ${subject}\n`);
-  const parents = [head, left];
-  if (index) {
-    parents.push(commit(await treeWith(git, base, index.before), [head], `legit: index before ${subject}\n`));
-    parents.push(commit(await treeWith(git, base, index.after), [head], `legit: index after ${subject}\n`));
+  const parents = [head, commit(afterTree, [head], `legit: after ${subject}\n`)];
+  if (indexBefore && indexAfter) {
+    parents.push(commit(indexBefore, [head], `legit: index before ${subject}\n`));
+    parents.push(commit(indexAfter, [head], `legit: index after ${subject}\n`));
   }
-  const sha = commit(await treeWith(git, base, before), parents, `legit: ${subject}\n\n${list.join('\n')}\n`);
+  const sha = commit(beforeTree, parents, `legit: ${subject}\n\n${list.join('\n')}\n`);
   await git.flush();
   for (let time = Date.now(), tries = 0; ; time++, tries++) {
     const ref = `${DISCARDED}/${time}`;

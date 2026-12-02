@@ -403,6 +403,41 @@ async function trackedStatus(git: Git, paths: string[], untracked = false): Prom
   return { out, asked: named ? new Set(paths) : null };
 }
 
+/** Merely touched files refreshed (`refreshTouched`), as each was then (its record and stat), by repository. */
+const refreshed = new WeakMap<Git, Set<string>>();
+/** Kept of them, at most; past that, it starts again. */
+const MAX_REFRESHED = 10_000;
+
+/**
+ * Refresh the index's stat info of files that were merely touched (`records`: same content, new stat), so
+ * git stops taking them for changed. Only those files, not every one (a refresh of the whole index looks at
+ * every file again), and each only once as it is: the index written wakes the watcher, which looks again,
+ * and a file a refresh doesn't settle (racily new, or filters, or an fsmonitor) would be refreshed on every
+ * look, each writing the index and so asking for the next, without end.
+ */
+async function refreshTouched(git: Git, records: Raw[]) {
+  if (!records.length) return;
+  let tried = refreshed.get(git);
+  if (!tried) refreshed.set(git, (tried = new Set()));
+  const keys = await Promise.all(
+    records.map(async (r) => {
+      const path = r.paths.at(-1)!;
+      const st = await lstat(join(git.root, Buffer.from(path, 'latin1').toString('utf8')), { bigint: true }).then(
+        (st) => `${st.ino} ${st.mode} ${st.size} ${st.mtimeNs} ${st.ctimeNs}`,
+        () => '-',
+      );
+      return `${r.meta}\0${path}\0${st}`;
+    }),
+  );
+  const paths = records.flatMap((r, k) => (tried.has(keys[k]) ? [] : [r.paths.at(-1)!]));
+  if (!paths.length) return;
+  if (tried.size + keys.length > MAX_REFRESHED) tried.clear();
+  for (const k of keys) tried.add(k);
+  // Arguments reach git as UTF-8: a path that isn't can't be named, and then the whole index is refreshed.
+  const named = paths.length <= MAX_STATUS_PATHS && paths.every((p) => fromUtf8(toUtf8(p)) === p);
+  await git.run(named ? ['--literal-pathspecs', 'add', '--refresh', '--', ...paths.map(toUtf8)] : ['update-index', '-q', '--refresh'], { allowFail: true });
+}
+
 /**
  * Every uncommitted change as one diff per file, HEAD to the working tree, then untracked
  * files as all-added diffs. Each file says what of it is staged. `index` fingerprints the
@@ -472,7 +507,7 @@ export async function workDiff(git: Git, key: string): Promise<{ diff: CommitDif
   // Only files that were merely touched are refreshed, the one time: the lock would fail a git the user runs meanwhile.
   // diff-index names a file whose stat differs from its index entry's with no SHA on the working-tree side (as diff-files
   // would list it): one whose content doesn't differ was merely touched. Read so, without another look at every file.
-  if (rawFiles.some((r) => touched(r) && !unstaged.has(r.paths.at(-1)!))) await git.run(['update-index', '-q', '--refresh'], { allowFail: true });
+  await refreshTouched(git, rawFiles.filter((r) => touched(r) && !unstaged.has(r.paths.at(-1)!)));
   const shown = new Set(d.files.map((f) => f.path));
   const renamed = new Set(d.files.flatMap((f) => (f.oldPath === undefined ? [] : [f.oldPath])));
 

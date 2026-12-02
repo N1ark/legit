@@ -3,6 +3,9 @@
 ## Unreleased
 
 - ⌘+, ⌘− and ⌘0 zoom the window in, out and back to actual size (View menu).
+- Files merely touched (same content, new date) no longer have every look at uncommitted changes refresh the whole index: only those files are refreshed (`git add --refresh -- <them>`, instead of `update-index --refresh` looking at every file again, 0.6–1.1 s on a big tree), and each only once as it is. Before, a file the refresh didn't settle was refreshed on every look, and each refresh wrote the index, which asked for the next look: a look every 1–2 s, without end.
+- Discarding builds the backup's trees at once rather than one after another (2 to 4 of them, three gits each: 8 s on a busy machine).
+- Settings ▸ Logs no longer says the page froze while its window was behind others: the system holds back its timers then, to about once a second, with the page idle.
 
 ## 0.31.2 — 2026-11-30
 

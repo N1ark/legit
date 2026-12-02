@@ -28,6 +28,8 @@ const SLOW_REQUEST = 1500;
 /** How often the page checks it's free to run, and how late a check is a freeze. */
 const TICK = 100;
 const FREEZE = 300;
+/** How late a check can come, in a window without focus, because the system holds its timers back rather than because the page is busy. */
+const THROTTLED = 1100;
 
 /** The latest answers, for what a freeze right after one was most likely busy with. */
 const answered: { what: string; at: number }[] = [];
@@ -61,7 +63,10 @@ setInterval(() => {
   const now = performance.now();
   const late = now - last - TICK;
   last = now;
-  if (document.hidden) {
+  // Hidden, or behind other windows: the system holds timers back on purpose, to about once a second
+  // (macOS's App Nap, WebKit's for a window it can't see), with the page idle. A tick held back longer
+  // than that, the page was busy after all.
+  if (document.hidden || (late < THROTTLED && !document.hasFocus())) {
     freeze = null;
     return;
   }
@@ -77,10 +82,13 @@ setInterval(() => {
     note(`slow: the page froze ${s(f.late)}${f.late > f.longest + 1 ? ` over ${s(now - f.start)} (longest ${s(f.longest)})` : ''}${after}`);
   }
 }, TICK);
-document.addEventListener('visibilitychange', () => {
+const resume = () => {
   last = performance.now();
   freeze = null;
-});
+};
+document.addEventListener('visibilitychange', resume);
+// Focused again: the tick held back meanwhile isn't a freeze either.
+window.addEventListener('focus', resume);
 
 window.addEventListener('error', (e) => keep('error', e.error ?? e.message));
 window.addEventListener('unhandledrejection', (e) => keep('unhandled', e.reason));
