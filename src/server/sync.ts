@@ -306,6 +306,15 @@ function maintainSoon(git: Git) {
   maintaining.set(git, timer);
 }
 
+/** `--prune`, so branches deleted on the remote stop being listed here, unless the user's config turns it off for this remote. */
+async function pruneFlag(git: Git, remote: string): Promise<'--prune' | '--no-prune'> {
+  for (const key of [`remote.${remote}.prune`, 'fetch.prune']) {
+    const v = (await git.configRead(['config', '--type=bool', '--get', key])).out.toString().trim();
+    if (v) return v === 'false' ? '--no-prune' : '--prune';
+  }
+  return '--prune';
+}
+
 /** Running fetches, so a second request for the same remote waits for the first. */
 const fetches = new Map<string, Promise<void>>();
 
@@ -321,7 +330,8 @@ export function fetchFrom(git: Git, remote: string): Promise<void> {
   if (!p) {
     p = (async () => {
       // Git's housekeeping after a fetch (`maintenance run --auto`, a process or two) runs once it's answered, not before.
-      const r = await runWithProgress(git, 'fetch', remote, ['fetch', '--no-auto-maintenance', remote], { allowFail: true, timeout: 120_000, env: await networkEnv(git) });
+      const [env, prune] = await Promise.all([networkEnv(git), pruneFlag(git, remote)]);
+      const r = await runWithProgress(git, 'fetch', remote, ['fetch', '--no-auto-maintenance', prune, remote], { allowFail: true, timeout: 120_000, env });
       if (r.code === 0) return maintainSoon(git);
       const err = r.err.trim();
       const auth = /terminal prompts disabled|could not read Username|Authentication failed|Permission denied|Host key verification failed/i.test(err);

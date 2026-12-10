@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fetching drops the remote branches that were deleted there (`git fetch --prune`), so they no longer pile up in the branch list; a local branch whose upstream went shows it as gone. A repository with `fetch.prune` or `remote.<name>.prune` set to false keeps them.
+
 ## 0.32.0 — 2026-12-10
 
 Edit conflicts in the diff, GitHub's HTML and highlighted code in comments, and no more `--` turning into a dash.

@@ -82,6 +82,20 @@ test('fetch: updates remote-tracking refs and the fetch time, and fails cleanly'
   await assert.rejects(fetchRemote(repo), /no remote/);
 });
 
+test('fetch: branches deleted on the remote are dropped here, unless prune is turned off', async () => {
+  const repo = await Repo.open(dir);
+  og('push', '-q', 'origin', 'main:gone', 'main:kept');
+  await fetchRemote(repo);
+  assert.ok(git('branch', '-r').includes('origin/gone'));
+  og('push', '-q', 'origin', ':gone');
+  await fetchRemote(repo);
+  assert.ok(!git('branch', '-r').includes('origin/gone'));
+  git('config', 'fetch.prune', 'false');
+  og('push', '-q', 'origin', ':kept');
+  await fetchRemote(repo);
+  assert.ok(git('branch', '-r').includes('origin/kept'));
+});
+
 test('fetch: every remote, and one that fails is named while the others still land', async () => {
   const repo = await Repo.open(dir);
   // An upstream the branch doesn't track, ahead of origin by one commit.
