@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.32.0 — 2026-12-10
+
+Edit conflicts in the diff, GitHub's HTML and highlighted code in comments, and no more `--` turning into a dash.
 
 - The conflict view's diff can be edited like a commit's: double-click a line (or its menu) to change, add or delete lines of the file, conflict markers included. Taking out a file's last markers marks it resolved; the toast's Undo puts the file back.
 - macOS no longer rewrites what you type: `--` stays two dashes, quotes stay straight, and words aren't autocorrected or replaced (desktop app).
