@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "legit"
-version = "0.32.0"
+version = "0.32.1"
 dependencies = [
  "objc2-foundation",
  "serde",
