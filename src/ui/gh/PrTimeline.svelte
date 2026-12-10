@@ -240,7 +240,7 @@
               </div>
             </div>
           {:else}
-            <div class="card-body"><Markdown text={item.body} /></div>
+            <div class="card-body"><Markdown text={item.body} html /></div>
           {/if}
         </li>
       {:else if e.kind === 'item' && e.item.kind === 'event'}
@@ -280,7 +280,7 @@
             {/if}
           </header>
           {#if e.review?.body.trim()}
-            <div class="card-body"><Markdown text={e.review.body} /></div>
+            <div class="card-body"><Markdown text={e.review.body} html /></div>
           {/if}
           {#if e.threads.length || e.replies.length}
             <div class="threads" aria-label="Its comments on the diff">

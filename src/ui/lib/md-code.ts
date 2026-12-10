@@ -3,7 +3,7 @@
 
 import { Lru } from './cache.ts';
 import { highlight, segments } from './highlighter.ts';
-import { highlightable } from './languages.ts';
+import { fencePath, highlightable } from './languages.ts';
 
 export interface Fence {
   code: HTMLElement;
@@ -66,6 +66,14 @@ export class Fences {
     if (had) return this.fill(f, copy(had));
     this.fences.set(f.code, f);
     this.io.observe(f.code);
+  }
+
+  /** No longer highlight `f`, whose element is gone or shows something else. */
+  remove(f: Fence) {
+    f.done = true;
+    if (this.fences.get(f.code) !== f) return;
+    this.io.unobserve(f.code);
+    this.fences.delete(f.code);
   }
 
   destroy() {
@@ -136,3 +144,16 @@ export class Fences {
     });
   }
 }
+
+/** The code blocks of messages, highlighted as they come into view. */
+let messages: Fences | null = null;
+
+/** A message's code block (`<code {@attach fence(text, lang)}>`): its text, highlighted once it's near the view when its language is known. */
+export const fence = (text: string, lang: string | undefined) => (code: HTMLElement) => {
+  code.textContent = text;
+  const path = fencePath(lang);
+  if (!path) return;
+  const f: Fence = { code, text, path };
+  (messages ??= new Fences(null)).add(f);
+  return () => messages!.remove(f);
+};

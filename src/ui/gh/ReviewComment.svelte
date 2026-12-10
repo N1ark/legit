@@ -79,7 +79,7 @@
     <div class="body">
       {#each parts as p, k (k)}
         {#if 'md' in p}
-          <Markdown text={p.md} images />
+          <Markdown text={p.md} images html />
         {:else}
           <Suggestion {number} {thread} {comment} index={k} lines={p.suggestion} />
         {/if}

@@ -73,6 +73,7 @@ const closing = (body: string) =>
 if (pull(14)) pull(14).author = actor('monalisa');
 if (pull(12)) {
   pull(12).body = [
+    '<!-- Describe the change, and link the issue it closes. -->',
     'Parses `.widget` files into specs, so the renderer no longer reads them by hand.',
     '',
     '## What changes',
@@ -80,6 +81,18 @@ if (pull(12)) {
     '- a **tokenizer** for the spec syntax (strings, numbers, nested blocks)',
     '- a recursive-descent **parser** producing `WidgetSpec`',
     '- `loadSpec()` now goes through the parser',
+    '',
+    '<details>',
+    '<summary>The parser\'s entry point</summary>',
+    '',
+    '```ts',
+    'export function parse(src: string): WidgetSpec {',
+    '  const tokens = tokenize(src);',
+    '  return block(tokens, 0).spec;',
+    '}',
+    '```',
+    '',
+    '</details>',
     '',
     'Closes #7',
   ].join('\n');

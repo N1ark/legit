@@ -1,6 +1,7 @@
 <script lang="ts">
   // A commit message rendered as markdown, built as elements from the lexer's tokens (never as
   // HTML, so a message's own tags show as text). `#123` links to the repository's GitHub issue.
+  // GitHub's markdown (`html`) has the tags GitHub allows built as elements too (lib/md-html.ts).
   // A markdown file (`file`) renders as GitHub shows it, with the blocks a diff changed marked, or, given
   // its old version, as GitHub's rich diff (lib/md-diff.ts): built by a view of its own (lib/md-view.ts),
   // a slice at a time, however big it is.
@@ -16,12 +17,15 @@
   import type { IssueRef } from '../shared/gh-issues.ts';
   import { type EmojiToken, type RefToken, type Token, type Tokens, lexBlocks, lexInline, refUrl, safeHref } from './lib/markdown.ts';
   import { emojis } from './lib/gh-emojis.svelte.ts';
+  import { fence } from './lib/md-code.ts';
+  import { type HtmlElement, type Piece, VOID, nestHtml } from './lib/md-html.ts';
 
   let {
     text,
     inline = false,
     links = 'click',
     images = false,
+    html = false,
     file,
     changed,
     old,
@@ -35,6 +39,8 @@
     links?: 'click' | 'mod' | 'off';
     /** Show images (a GitHub comment's), rather than links to them. */
     images?: boolean;
+    /** GitHub's markdown (a comment's, a description's): its HTML as GitHub shows it, comments hidden. */
+    html?: boolean;
     /** A markdown file's path, to render it as a document: relative links and images are its repository's files. */
     file?: string;
     /** A file's lines (1-based) a diff adds or changes, whose blocks are marked. */
@@ -106,10 +112,13 @@
   const decode = (s: string) => s.replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (_, e) => ENTITIES[e]);
   const plain = (s: string): Token => ({ type: 'text', raw: s, text: s, escaped: true });
   const tip = (href: string) => (links === 'mod' ? `${MOD}-click to open ${href}` : href);
+  /** The pieces to render of `list`: its HTML as elements when it's GitHub's. */
+  const pieces = (list: readonly Token[], block: boolean): readonly Piece[] => (html ? nestHtml(list, block) : list);
+  const imgSrc = (src: string | undefined) => (images && src?.startsWith('https:') ? src : null);
 </script>
 
 <!-- `ref`: what a `#123` link points at, once known, shown as its state's icon and a hover card. -->
-{#snippet link(href: string | null, title: string | null | undefined, inner: Token[], ref?: IssueRef | null)}
+{#snippet link(href: string | null, title: string | null | undefined, inner: readonly Piece[], ref?: IssueRef | null)}
   {#if href && links !== 'off'}
     <a
       {href}
@@ -125,9 +134,28 @@
   {/if}
 {/snippet}
 
-{#snippet spans(list: Token[])}
-  {#each list as t, k (k)}
-    {#if t.type === 'text'}
+<!-- An element of GitHub's HTML, holding blocks or spans. -->
+{#snippet element(e: HtmlElement, block: boolean)}
+  {#if e.tag === 'a'}
+    {@render link(e.attrs.href ?? null, e.attrs.title, e.children)}
+  {:else if e.tag === 'img' && imgSrc(e.attrs.src)}
+    <img class="img" {...e.attrs} src={imgSrc(e.attrs.src)} loading="lazy" referrerpolicy="no-referrer" />
+  {:else if e.tag === 'img'}
+    {@render link(e.attrs.src ?? null, e.attrs.title, [plain(`🖼 ${e.attrs.alt || e.attrs.src || 'image'}`)])}
+  {:else if VOID.has(e.tag)}
+    <svelte:element this={e.tag} {...e.attrs} />
+  {:else}
+    <svelte:element this={e.tag} {...e.attrs}
+      >{#if block}{@render blocks(e.children)}{:else}{@render spans(e.children)}{/if}</svelte:element
+    >
+  {/if}
+{/snippet}
+
+{#snippet spans(tokens: readonly Piece[])}
+  {#each pieces(tokens as Token[], false) as t, k (k)}
+    {#if t.type === 'element'}
+      {@render element(t as HtmlElement, false)}
+    {:else if t.type === 'text'}
       {#if 'tokens' in t && t.tokens}{@render spans(t.tokens)}{:else}{decode(t.text)}{/if}
     {:else if t.type === 'escape'}
       {t.text}
@@ -170,14 +198,18 @@
   {/each}
 {/snippet}
 
-{#snippet blocks(list: Token[])}
-  {#each list as t, k (k)}
-    {#if t.type === 'paragraph'}
+{#snippet blocks(tokens: readonly Piece[])}
+  {#each pieces(tokens as Token[], true) as t, k (k)}
+    {#if t.type === 'element'}
+      {@render element(t as HtmlElement, true)}
+    {:else if t.type === 'escape'}
+      {t.text}
+    {:else if t.type === 'paragraph'}
       <p>{@render spans((t as Tokens.Paragraph).tokens)}</p>
     {:else if t.type === 'heading'}
       <svelte:element this={`h${(t as Tokens.Heading).depth}`}>{@render spans((t as Tokens.Heading).tokens)}</svelte:element>
     {:else if t.type === 'code'}
-      <pre><code>{t.text}</code></pre>
+      <pre><code {@attach fence(t.text, (t as Tokens.Code).lang)}></code></pre>
     {:else if t.type === 'blockquote'}
       <blockquote>{@render blocks((t as Tokens.Blockquote).tokens)}</blockquote>
     {:else if t.type === 'list'}

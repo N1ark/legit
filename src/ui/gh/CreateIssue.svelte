@@ -107,7 +107,7 @@
       <TextArea bind:value={body} rows={10} placeholder="Description" aria-label="Description" {@attach refComplete} />
     {:else}
       <div class="preview">
-        {#if body.trim()}<Markdown text={body} />{:else}<span class="muted">Nothing to preview.</span>{/if}
+        {#if body.trim()}<Markdown text={body} html />{:else}<span class="muted">Nothing to preview.</span>{/if}
       </div>
     {/if}
     <div class="pick">

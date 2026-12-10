@@ -307,7 +307,7 @@
           {:else}
             <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
             <div class="card-body md-body" class:editable={pr.canUpdate} ondblclick={() => edit('body')}>
-              {#if pr.body.trim()}<Markdown text={pr.body} />{:else}<p class="muted">No description</p>{/if}
+              {#if pr.body.trim()}<Markdown text={pr.body} html />{:else}<p class="muted">No description</p>{/if}
             </div>
           {/if}
         </section>
