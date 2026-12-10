@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fetching drops the remote branches that were deleted there (`git fetch --prune`), so they no longer pile up in the branch list; a local branch whose upstream went shows it as gone. A repository with `fetch.prune` or `remote.<name>.prune` set to false keeps them.
+- Dragging a commit to move it takes the first time: the drag could end as it began, with no line showing where it would go.
 
 ## 0.32.0 — 2026-12-10
 

@@ -212,8 +212,14 @@
     dragging = app.editable.map((c) => c.sha).filter((s) => app.selected.includes(s));
     e.dataTransfer!.effectAllowed = 'move';
     e.dataTransfer!.setData('text/plain', dragging.join(' '));
-    // A row scrolled out of view is unmounted, and its dragend never comes: the next pointer move after the drag ends it.
-    window.addEventListener('pointermove', () => dragging && ondragend(), { once: true });
+    // A row scrolled out of view is unmounted, and its dragend never comes: a pointer move once no dragover has come for a
+    // moment ends it. Not the first one: WebKit can still deliver a move queued from before the drag began.
+    watch?.abort();
+    watch = new AbortController();
+    let last = performance.now();
+    const { signal } = watch;
+    window.addEventListener('dragover', () => (last = performance.now()), { capture: true, signal });
+    window.addEventListener('pointermove', () => performance.now() - last > 250 && ondragend(), { signal });
   }
 
   function ondragover(e: DragEvent, sha: string) {
@@ -233,7 +239,10 @@
     ondragend();
   }
 
+  let watch: AbortController | undefined;
   function ondragend() {
+    watch?.abort();
+    watch = undefined;
     dragging = null;
     drop = null;
   }
