@@ -16,6 +16,7 @@ import { localBranches, switchBranch } from './branches.ts';
 import { GITLINK, RENAME_ARGS, applyLines, commitDiff, diffTree, parseDiff } from './diff.ts';
 import { Git, GitError, type Merger, type RawCommit, formatIdent, fromUtf8, parseIdent, toUtf8 } from './git.ts';
 import { pickGithubRepo } from './github.ts';
+import { spliceLines } from './lines.ts';
 import { issueRepo } from './gh/context.ts';
 import { knownPr } from './gh/pulls.ts';
 import { BAD_IDENT, buildMessage, parseMessage } from './message.ts';
@@ -993,32 +994,12 @@ export class Repo {
       if (!f) throw new GitError(`${req.path} isn't changed by this commit.`);
       if (!f.partial || f.status === 'D') throw new GitError(`${req.path} can't be edited line by line.`);
       const blob = (await this.git.readObjects([f.newSha])).get(f.newSha)!.data.toString('latin1');
-      const lines = blob.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-      const count = req.count ?? 1;
-      if (!Number.isInteger(count) || count < 1) throw new GitError('Edit how many lines?');
-      if (!Number.isInteger(req.line) || req.line < 1 || req.line + count - 1 > lines.length) {
-        throw new GitError(`${req.path} has no line ${req.line + count - 1} in this commit; refresh.`);
-      }
-      const old = lines.slice(req.line - 1, req.line - 1 + count);
-      // The text arrives as UTF-8: a line in another encoding would come back garbled.
-      const bad = old.findIndex((l) => fromUtf8(toUtf8(l)) !== l);
-      if (bad >= 0) throw new GitError(`Line ${req.line + bad} of ${req.path} isn't UTF-8 text, so it can't be edited here.`);
-      if (req.text === null) {
-        lines.splice(req.line - 1, count);
-      } else {
-        if (typeof req.text !== 'string') throw new GitError('Missing the new text.');
-        // Keep the file's line endings: the last line's own, or (on a last line without one) the file's.
-        const ending = /\r?\n$/.exec(old.at(-1)!)?.[0] ?? '';
-        const eol = /\r?\n$/.exec(old[0])?.[0] || (lines.at(-2)?.endsWith('\r\n') ? '\r\n' : '\n');
-        const text = fromUtf8(req.text).split('\n').map((l) => l.replace(/\r$/, '')).join(eol) + ending;
-        if (text === old.join('')) throw new GitError(count > 1 ? 'Those lines are unchanged.' : 'That line is unchanged.');
-        lines.splice(req.line - 1, count, text);
-      }
-      const sha = this.git.writeObject('blob', Buffer.from(lines.join(''), 'latin1'));
+      const text = spliceLines(blob, req.path, req.line, req.count ?? 1, req.text, ' in this commit');
+      const sha = this.git.writeObject('blob', Buffer.from(text, 'latin1'));
       await this.git.flush();
       const tree = await this.treeWith(c.tree, [`${f.newMode} ${sha}\t${f.path}`]);
       const what = req.text === null ? 'delete line' : 'edit line';
-      return this.retree(count > 1 ? `${what}s` : what, chain, k, tree);
+      return this.retree((req.count ?? 1) > 1 ? `${what}s` : what, chain, k, tree);
     }, WRITES);
   }
 

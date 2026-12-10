@@ -386,7 +386,7 @@
       inset={barHeight}
       {review}
       onremove={remove}
-      oneditline={editLine}
+      oneditline={readonly ? undefined : editLine}
       fileActions={(f) => [
         !readonly && {
           label: 'Remove file from commit',

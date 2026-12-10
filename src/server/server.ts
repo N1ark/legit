@@ -31,7 +31,7 @@ import { onProgress } from './progress.ts';
 import { KnownIgnored, type TreeWatch, foldPaths, watchTree } from './watch.ts';
 import { folderState, unwatchWork, watchWork, workChanged } from './work.ts';
 import {
-  abortOp, conflictDiff, continueOp, fetchRemote, markResolved, mergeBranch, resolveBlock, resolveSubmodule, unresolveBlock, pull, rebaseBranch, rebuildBranch, rebuildPlan,
+  abortOp, conflictDiff, continueOp, editConflictLine, fetchRemote, markResolved, mergeBranch, resolveBlock, resolveSubmodule, unresolveBlock, pull, rebaseBranch, rebuildBranch, rebuildPlan,
 } from './sync.ts';
 import { addWorktree, fallbackWorktrees, findWorktree, removeWorktree, worktrees } from './worktrees.ts';
 import { cloneInfo, cloneRepo, cloned } from './clone.ts';
@@ -478,6 +478,7 @@ export function serve(repo: Repo, opts: ServeOpts): Promise<{ url: string; close
     copyTo: (b) => copyTo(repo, b),
     resolve: (b) => markResolved(repo, b),
     resolveBlock: (b) => resolveBlock(repo, b),
+    editConflictLine: (b) => editConflictLine(repo, b),
     resolveSubmodule: (b) => resolveSubmodule(repo, b),
     unresolveBlock: (b) => unresolveBlock(repo, b),
     continue: () => continueOp(repo),

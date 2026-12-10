@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The conflict view's diff can be edited like a commit's: double-click a line (or its menu) to change, add or delete lines of the file, conflict markers included. Taking out a file's last markers marks it resolved; the toast's Undo puts the file back.
 - macOS no longer rewrites what you type: `--` stays two dashes, quotes stay straight, and words aren't autocorrected or replaced (desktop app).
 - Pull request descriptions, comments and reviews show their HTML as GitHub does: `<details>` folds, `<sub>`, `<kbd>`, `<br>`, `<img>` and the other tags GitHub allows render, and HTML comments (a template's instructions) are hidden. Commit messages still show tags as text.
 - Code blocks in descriptions, comments and commit messages are syntax-highlighted (` ```ts `, ` ```rust `…), as in a markdown file.

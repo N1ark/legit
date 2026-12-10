@@ -86,6 +86,15 @@
       run: () => app.sync('unresolveBlock', { path, id }),
     });
   }
+  // A line of the working tree edited in the diff (as in a commit's); the toast can put the file back.
+  async function editLine(path: string, line: number, text: string | null, count: number) {
+    const id = String(++picks);
+    const r = await app.sync('editConflictLine', { path, line, text, count, id }, undefined, false, {
+      label: 'Undo',
+      run: () => app.sync('unresolveBlock', { path, id }),
+    });
+    return !!r;
+  }
   // A submodule both sides moved: resolved by picking the commit it points at.
   const SUB_SIDES = [
     ['ours', 'Use ours', 'The commit it points at on this side (HEAD)'],
@@ -158,7 +167,7 @@
     <div class="meta">
       <p class="muted hint">
         {#if c.files.length}
-          Keep a side of every conflict in a file here, or of each one in the diff below; or resolve the file in your editor and mark it resolved.
+          Keep a side of every conflict in a file here, or of each one in the diff below, or double-click a line there to edit it; or resolve the file in your editor and mark it resolved.
         {:else if c.unstaged.length}
           Stage these again or undo their changes to continue.
         {:else}
@@ -326,7 +335,7 @@
       <p class="muted empty">{error}</p>
     {:else if diff}
       {#key diff.sha}
-        <DiffView bind:this={diffView} summary={diff} {sel} readonly={true} initial={at} onresolve={keep} />
+        <DiffView bind:this={diffView} summary={diff} {sel} readonly={true} initial={at} onresolve={keep} oneditline={editLine} editTarget="the file" />
       {/key}
     {:else}
       <p class="muted empty">Loading changes…</p>

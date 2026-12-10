@@ -117,6 +117,7 @@
     initial = null,
     onremove,
     oneditline,
+    editTarget = 'the commit',
     onresolve,
     onstage,
     changeActions,
@@ -138,8 +139,11 @@
     onremove?: (selection: Selection) => void;
     /** Conflicts: keep one side (or both) of the conflict whose `<<<<<<<` is on new-side line `line` of `path`. */
     onresolve?: (path: string, line: number, side: 'ours' | 'theirs' | 'both') => void;
-    /** Replace `count` lines from line `line` of the commit's version of file `path` with `text` (lines separated by \n; null deletes them). */
+    /** Replace `count` lines from line `line` of the new version of file `path` with `text` (lines separated by \n; null deletes
+     *  them): lines can be edited, read-only or not. */
     oneditline?: (path: string, line: number, text: string | null, count: number) => Promise<boolean>;
+    /** What a line deleted is deleted from, in its menu. */
+    editTarget?: string;
     /**
      * Uncommitted changes: `sel` is what's staged, and picking lines stages or unstages them at once
      * (`on`). Files' `mixed` lines show as neither until picked.
@@ -1726,11 +1730,11 @@
     drag.last = r;
   }
 
-  /** Row r of file i is a line of the commit's version of a text file (added or unchanged). */
+  /** Row r of file i is a line of the new version of a text file (added or unchanged). */
   function canEdit(i: number, r: number): boolean {
     const f = files[i];
     const rows = contents[i];
-    return !!oneditline && !readonly && f.partial && f.status !== 'D' && !!rows && !isHead(rows.kind[r]) && rows.n[r] > 0;
+    return !!oneditline && f.partial && f.status !== 'D' && !!rows && !isHead(rows.kind[r]) && rows.n[r] > 0;
   }
 
   /** Focus the field when it's first shown (with the caret at `caret`, else at the end), not each time scrolling mounts it again. */
@@ -1940,7 +1944,7 @@
         run: () => startEdit(i, r),
       },
       canEdit(i, r) && { label: 'Insert line below', icon: TextIndentRegular, run: () => insertBelow(i, r) },
-      canEdit(i, r) && { label: 'Delete line', icon: TrashRegular, note: 'From the commit', run: () => deleteLine(i, r) },
+      canEdit(i, r) && { label: 'Delete line', icon: TrashRegular, note: `From ${editTarget}`, run: () => deleteLine(i, r) },
       !!onremove && !readonly && ci >= 0 && f.partial && {
         label: many
           ? `Remove ${count} picked changes from commit`

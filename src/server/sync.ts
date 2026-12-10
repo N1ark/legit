@@ -19,6 +19,7 @@ import { type Git, GitError, type RawCommit, fromUtf8, toUtf8 } from './git.ts';
 import type { Repo } from './repo.ts';
 import { ASIDE, autostash, moveWork, withAutostash } from './carry.ts';
 import { UPSTREAM } from './base.ts';
+import { spliceLines } from './lines.ts';
 import { runWithProgress } from './progress.ts';
 import { pruneRefs } from './retention.ts';
 
@@ -776,7 +777,8 @@ const MID = /^={7}\r?$/;
 const CLOSE = /^>{7}(?: |\r?$)/;
 
 /** What a click on a conflict replaced, per file, so its toast can undo it (one step). */
-const keptBlocks = new Map<string, { before: Buffer; staged: boolean; id: string }>();
+/** `conflicted`: the file was unmerged before the change (an edit can change a merged file too). */
+const keptBlocks = new Map<string, { before: Buffer; staged: boolean; id: string; conflicted: boolean }>();
 const MAX_KEPT_BLOCKS = 20;
 
 /** A conflicted file of the repo's working tree, as a byte path and a file path, refused unless unmerged. */
@@ -877,15 +879,53 @@ export function resolveBlock(repo: Repo, req: { path?: string; line?: number; si
     const staged = !MARKERS.test(after);
     if (staged) await git.run(['--literal-pathspecs', 'add', '-A', '-f', '--', path]);
     const key = `${git.root}\0${raw}`;
-    keptBlocks.delete(key);
-    keptBlocks.set(key, { before, staged, id: String(req.id ?? '') });
-    // Each holds a whole file, for a toast's undo: the last few files' are plenty.
-    if (keptBlocks.size > MAX_KEPT_BLOCKS) keptBlocks.delete(keptBlocks.keys().next().value!);
+    keep(key, { before, staged, id: String(req.id ?? ''), conflicted: true });
     return done(repo, `Kept ${what} in ${path}${staged ? "; no conflicts are left in it, so it's marked resolved" : ''}.`);
   });
 }
 
-/** Undo the `resolveBlock` `id` in `path`, if it's the last one there: the file as it was, and conflicted again if it was marked resolved. */
+function keep(key: string, kept: typeof keptBlocks extends Map<string, infer V> ? V : never) {
+  keptBlocks.delete(key);
+  keptBlocks.set(key, kept);
+  // Each holds a whole file, for a toast's undo: the last few files' are plenty.
+  if (keptBlocks.size > MAX_KEPT_BLOCKS) keptBlocks.delete(keptBlocks.keys().next().value!);
+}
+
+/**
+ * Replace `count` lines from `line` of `path` in the working tree, as the conflict view shows it (markers
+ * included), with `text` (null deletes them). A conflicted file whose last markers the edit takes out is marked
+ * resolved, as keeping a side does; a merged file the index had as it was is staged again, so it stays merged.
+ */
+export function editConflictLine(
+  repo: Repo,
+  req: { path?: string; line?: number; count?: number; text?: string | null; id?: string },
+): Promise<SyncResult> {
+  return repo.exclusive(async () => {
+    const git = repo.git;
+    const path = String(req.path ?? '');
+    const raw = fromUtf8(path);
+    if (!path || path.split('/').some((p) => p === '..' || p === '' || p === '.git')) throw new GitError(`${path} isn't a path in the repository.`);
+    if (!(await currentKind(git))) throw new GitError('Nothing is being merged any more; nothing was changed.');
+    const file = join(git.root, path);
+    const st = await lstat(file).catch(() => null);
+    if (!st?.isFile()) throw new GitError(`${path} isn't a file in the working tree; nothing was changed.`);
+    const conflicted = (await unmergedPaths(git)).has(raw);
+    // In step with the index before, so staged again after.
+    const synced = !conflicted && (await git.run(['--literal-pathspecs', 'diff', '--quiet', '--', path], { allowFail: true })).code === 0;
+    const before = await readFile(file);
+    const was = before.toString('latin1');
+    const after = spliceLines(was, path, Number(req.line), req.count === undefined ? 1 : Number(req.count), req.text ?? null, '');
+    await writeFile(file, Buffer.from(after, 'latin1'));
+    const resolved = conflicted && MARKERS.test(was) && !MARKERS.test(after);
+    const staged = resolved || synced;
+    if (staged) await git.run(['--literal-pathspecs', 'add', '-A', '-f', '--', path]);
+    keep(`${git.root}\0${raw}`, { before, staged, id: String(req.id ?? ''), conflicted });
+    const n = req.count && req.count > 1 ? `${req.count} lines` : `line ${req.line}`;
+    return done(repo, `${req.text == null ? 'Deleted' : 'Edited'} ${n} of ${path}${resolved ? "; no conflicts are left in it, so it's marked resolved" : ''}.`);
+  });
+}
+
+/** Undo the `resolveBlock` or `editConflictLine` `id` in `path`, if it's the last one there: the file as it was, and conflicted again if it was marked resolved. */
 export function unresolveBlock(repo: Repo, req: { path?: string; id?: string }): Promise<SyncResult> {
   return repo.exclusive(async () => {
     const git = repo.git;
@@ -894,12 +934,16 @@ export function unresolveBlock(repo: Repo, req: { path?: string; id?: string }):
     const kept = keptBlocks.get(key);
     if (!kept) throw new GitError(`There's nothing to undo in ${path}.`);
     if (kept.id !== String(req.id ?? '')) throw new GitError(`Only the last choice made in ${path} can be undone; nothing was changed.`);
-    // The index remembers the conflict that `git add` resolved (its resolve-undo record).
-    if (kept.staged) await git.run(['update-index', '--unresolve', '--', path], { allowFail: true });
-    await conflictedFile(git, path).catch(() => {
-      throw new GitError(`Couldn't make ${path} conflicted again; nothing was changed.`);
-    });
+    if (kept.conflicted) {
+      // The index remembers the conflict that `git add` resolved (its resolve-undo record).
+      if (kept.staged) await git.run(['update-index', '--unresolve', '--', path], { allowFail: true });
+      await conflictedFile(git, path).catch(() => {
+        throw new GitError(`Couldn't make ${path} conflicted again; nothing was changed.`);
+      });
+    }
     await writeFile(join(git.root, path), kept.before);
+    // A merged file staged with the edit: staged again as it was.
+    if (!kept.conflicted && kept.staged) await git.run(['--literal-pathspecs', 'add', '-A', '-f', '--', path]);
     keptBlocks.delete(key);
     return done(repo, `Put ${path} back as it was.`);
   });
