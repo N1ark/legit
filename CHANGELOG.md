@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- macOS no longer rewrites what you type: `--` stays two dashes, quotes stay straight, and words aren't autocorrected or replaced (desktop app).
 - Pull request descriptions, comments and reviews show their HTML as GitHub does: `<details>` folds, `<sub>`, `<kbd>`, `<br>`, `<img>` and the other tags GitHub allows render, and HTML comments (a template's instructions) are hidden. Commit messages still show tags as text.
 - Code blocks in descriptions, comments and commit messages are syntax-highlighted (` ```ts `, ` ```rust `…), as in a markdown file.
 - ⌘+, ⌘− and ⌘0 zoom the window in, out and back to actual size (View menu).

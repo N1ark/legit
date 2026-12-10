@@ -102,6 +102,8 @@ const ZOOM_STEPS: [f64; 9] = [0.5, 0.67, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0];
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    no_substitutions();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
             // `legit <path>` or a second launch: open the repo in this instance's window.
@@ -175,6 +177,22 @@ fn main() {
                 stop(take_all(app));
             }
         });
+}
+
+/// No smart dashes or quotes, autocorrect or text replacement in the page's text fields: commit
+/// messages and code keep `--`, `"` and what was typed. WebKit reads these defaults once it checks text.
+#[cfg(target_os = "macos")]
+fn no_substitutions() {
+    use objc2_foundation::{NSString, NSUserDefaults};
+    let defaults = NSUserDefaults::standardUserDefaults();
+    for key in [
+        "WebAutomaticDashSubstitutionEnabled",
+        "WebAutomaticQuoteSubstitutionEnabled",
+        "WebAutomaticSpellingCorrectionEnabled",
+        "WebAutomaticTextReplacementEnabled",
+    ] {
+        defaults.setBool_forKey(false, &NSString::from_str(key));
+    }
 }
 
 /// First non-flag argument after the program name, resolved against `cwd`.

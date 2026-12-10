@@ -1880,6 +1880,7 @@ dependencies = [
 name = "legit"
 version = "0.31.2"
 dependencies = [
+ "objc2-foundation",
  "serde",
  "tauri",
  "tauri-build",
